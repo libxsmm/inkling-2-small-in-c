@@ -54,15 +54,54 @@ typedef struct {
 typedef struct { uint64_t v; char pad[56]; } Flag;
 
 struct IkState {
-    int ctx, pos, chist;
+    int ctx, pos, chist, slack;
     int *cap;                            /* KV slots per layer */
     GBuf gb[IK_MAXG];
     float *logits;
     uint64_t step;
+    size_t nhist, nring;                 /* floats of the non-positional state per group */
+    float *snap[IK_SNAPS][IK_MAXG];
+    int snap_pos[IK_SNAPS];
     Flag flag[NGATH][IK_MAXG] __attribute__((aligned(64)));
 };
 
 int ik_state_pos(const IkState *s) { return s->pos; }
+int ik_state_ctx(const IkState *s) { return s->ctx; }
+int ik_state_swa_slack(const IkState *s) { return s->slack; }
+
+void ik_state_reset(IkState *s)
+{
+    for (int g = 0; g < ik_g.ng; g++) {
+        memset(s->gb[g].hist, 0, sizeof(float) * s->nhist);
+        memset(s->gb[g].kvring, 0, sizeof(float) * s->nring);
+    }
+    s->pos = 0;
+}
+
+int ik_state_snapshot(IkState *s, int k)
+{
+    if (k < 0 || k >= IK_SNAPS) return -1;
+#pragma omp parallel for
+    for (int g = 0; g < ik_g.ng; g++) {
+        if (!s->snap[k][g]) s->snap[k][g] = (float *)ik_alloc_node(sizeof(float) * (s->nhist + s->nring), ik_g.node[g]);
+        memcpy(s->snap[k][g], s->gb[g].hist, sizeof(float) * s->nhist);
+        memcpy(s->snap[k][g] + s->nhist, s->gb[g].kvring, sizeof(float) * s->nring);
+    }
+    s->snap_pos[k] = s->pos;
+    return 0;
+}
+
+int ik_state_restore(IkState *s, int k)
+{
+    if (k < 0 || k >= IK_SNAPS || !s->snap[k][0]) return -1;
+#pragma omp parallel for
+    for (int g = 0; g < ik_g.ng; g++) {
+        memcpy(s->gb[g].hist, s->snap[k][g], sizeof(float) * s->nhist);
+        memcpy(s->gb[g].kvring, s->snap[k][g] + s->nhist, sizeof(float) * s->nring);
+    }
+    s->pos = s->snap_pos[k];
+    return 0;
+}
 
 /* bump allocation from one node-local arena per group */
 typedef struct { char *p; size_t used, cap; } Arena;
@@ -77,12 +116,23 @@ static void *bump(Arena *a, size_t n)
 
 IkState *ik_state_new(const IkModel *m, int ctx)
 {
+    return ik_state_new_slack(m, ctx, 0);
+}
+
+IkState *ik_state_new_slack(const IkModel *m, int ctx, int swa_slack)
+{
     IkState *s = (IkState *)calloc(1, sizeof *s);
     const int L = m->L, E = m->E, KVD = m->KV * m->D, HD = m->H * m->D, nch = E / CH;
     s->ctx = ctx;
+    s->slack = swa_slack;
     s->chist = 2 * KVD + 2 * E;
+    s->nhist = (size_t)L * s->chist * (m->NC - 1);
+    s->nring = (size_t)L * m->NC * 2 * KVD;
     s->cap = (int *)calloc((size_t)L, sizeof(int));
-    for (int il = 0; il < L; il++) s->cap[il] = m->layer[il].swa && m->n_swa < ctx ? m->n_swa : ctx;
+    for (int il = 0; il < L; il++) {
+        const long sw = (long)m->n_swa + swa_slack;
+        s->cap[il] = m->layer[il].swa && sw < ctx ? (int)sw : ctx;
+    }
     s->logits = (float *)ik_alloc_node(sizeof(float) * (size_t)m->nvp, -1);
     for (int g = 0; g < ik_g.ng; g++) {
         GBuf *b = &s->gb[g];

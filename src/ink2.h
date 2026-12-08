@@ -71,10 +71,23 @@ void ik_model_free(IkModel *m);
 typedef struct IkState IkState;
 
 IkState *ik_state_new(const IkModel *m, int ctx);
+/* swa_slack: extra sliding-window KV slots, so the state can rewind up to that many positions */
+IkState *ik_state_new_slack(const IkModel *m, int ctx, int swa_slack);
 void     ik_state_free(IkState *s);
 int      ik_state_pos(const IkState *s);
+int      ik_state_ctx(const IkState *s);
+int      ik_state_swa_slack(const IkState *s);
+void     ik_state_reset(IkState *s);
+/* The non-positional state (short-conv histories) at the current position, kept in snapshot
+ * slot k (0 <= k < IK_SNAPS); restoring it also sets the position. 0 = ok. */
+#define IK_SNAPS 8
+int      ik_state_snapshot(IkState *s, int k);
+int      ik_state_restore(IkState *s, int k);
 /* One token at the next position. Returns the logits [nv] when want_logits, else NULL. */
 const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits);
+
+/* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c) */
+int ik_serve(const IkModel *m, IkState *s, const char *path);
 
 /* INK_PROF=1: per thread and phase, work and barrier-wait seconds */
 enum { IKP_EMBED, IKP_MIX, IKP_PROJ, IKP_QKV, IKP_ATTN, IKP_WO, IKP_OUT, IKP_FMIX, IKP_ROUTER, IKP_TOPK,

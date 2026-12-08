@@ -2,10 +2,12 @@
 /* main.c - ink2 CLI: greedy decode from token ids.
  *
  *   ink2 MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT]
+ *   ink2 MODEL.gguf --serve SOCKET [--serve-ctx N]
  *
  * --all OUT     OUT.all.f32: logits of every prompt position [n_prompt][n_vocab]
  * --logits OUT  OUT.f32: logits after the prompt; OUT.f32.<s>: after greedy step s
- * INK_PROF=1    per-phase decode profile; INK_EXPERT_Q8=1 int8 expert activations */
+ * --serve       compute backend for llama-server (LLAMA_REMOTE_BACKEND=SOCKET), see serve.c
+ * INK_PROF=1    per-phase decode profile; INK_EXPERT_Q8=1 / INK_TRUNK_Q8=1 int8 activations */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,21 +55,33 @@ static void phase_bytes(const IkModel *m, double *b)
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s MODEL.gguf --ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT]\n", argv[0]);
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s MODEL.gguf (--ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] | --serve SOCKET [--serve-ctx N])\n", argv[0]);
         return 2;
     }
-    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL;
-    int gen = 8, ctx = 4096;
+    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *serve = NULL;
+    int gen = 8, ctx = 4096, serve_ctx = 8192;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--ids")) ids = argv[i + 1];
         else if (!strcmp(argv[i], "--gen")) gen = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--ctx")) ctx = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--all")) all = argv[i + 1];
         else if (!strcmp(argv[i], "--logits")) lgo = argv[i + 1];
+        else if (!strcmp(argv[i], "--serve")) serve = argv[i + 1];
+        else if (!strcmp(argv[i], "--serve-ctx")) serve_ctx = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
-    if (!ids) { fprintf(stderr, "--ids is required\n"); return 2; }
+    if (serve) {
+        IkModel m;
+        const double t0 = ik_now();
+        if (ik_model_load(&m, path)) return 1;
+        printf("load %.1f s, %d threads\n", ik_now() - t0, omp_get_max_threads());
+        /* full-length sliding-window caches: a rewind may reach back to any checkpoint */
+        IkState *s = ik_state_new_slack(&m, serve_ctx, serve_ctx);
+        if (!s) return 1;
+        return ik_serve(&m, s, serve);
+    }
+    if (!ids) { fprintf(stderr, "--ids or --serve is required\n"); return 2; }
     int np = 0, *tok = (int *)malloc(sizeof(int) * (strlen(ids) + 1));
     for (const char *p = ids; *p;) {
         tok[np++] = (int)strtol(p, (char **)&p, 10);
