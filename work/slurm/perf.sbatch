@@ -30,6 +30,7 @@ run() {   # label threads env...
 for cfg in ${CONFIGS:-node_q8 node_exact socket_q8 node_flat_q8}; do
     case $cfg in
         node_q8)      run $cfg 256 INK_EXPERT_Q8=1 ;;
+        cold_q8)      run $cfg 256 INK_EXPERT_Q8=1 INK_DROP_CACHE=1 ;;
         node_exact)   run $cfg 256 ;;
         socket_q8)    run $cfg 128 INK_EXPERT_Q8=1 ;;
         node_flat_q8) run $cfg 256 INK_EXPERT_Q8=1 INK_GROUPS=1 ;;

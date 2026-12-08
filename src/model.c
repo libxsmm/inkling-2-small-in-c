@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 
 #include <math.h>
+#include <fcntl.h>
 #include <numa.h>
 #include <numaif.h>
 #include <sched.h>
@@ -94,6 +95,11 @@ static const IkTensor *need(IkModel *m, const char *name, int type, int64_t ne0,
     return t;
 }
 
+/* matrices allocated but not yet read; load_flush reads them all at once */
+#define MAXPEND 4096
+static struct { IkMat *w; const IkTensor *t; } pend[MAXPEND];
+static int npend;
+
 static int load_mat_g(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp, int split)
 {
     const IkTensor *t = need(m, name, -1, in, out, nexp);
@@ -116,18 +122,72 @@ static int load_mat_g(IkModel *m, IkMat *w, const char *name, int in, int out, i
         w->gp[g] = (unsigned char *)alloc_node(rows * w->rb * nexp, split && ik_g.node[g] >= 0 ? ik_g.node[g] : -1);
         if (!w->gp[g]) return -1;
     }
-    /* one read per (group, expert): rows [r0, r1) of expert e are contiguous in the file */
-#pragma omp parallel for schedule(dynamic, 1) collapse(2) reduction(| : bad)
-    for (int g = 0; g < w->ng; g++)
-        for (int e = 0; e < nexp; e++) {
-            const size_t rows = (size_t)(w->r0[g + 1] - w->r0[g]);
-            if (!rows) continue;
-            const int64_t off = t->off + ((int64_t)e * out + w->r0[g]) * (int64_t)w->rb;
-            bad |= ik_gguf_read(&m->g, t->shard, off, (int64_t)(rows * w->rb), w->gp[g] + (size_t)e * rows * w->rb) != 0;
-        }
-    if (bad) { fprintf(stderr, "ink2: read %s failed\n", name); return -1; }
+    if (npend == MAXPEND) { fprintf(stderr, "ink2: too many tensors\n"); return -1; }
+    pend[npend].w = w;
+    pend[npend].t = t;
+    npend++;
+    (void)bad;
     m->bytes += (size_t)t->nbytes;
     return 0;
+}
+
+/* Read every pending matrix in one parallel pass: the node-bound pages are first faulted in
+ * parallel, then fixed-size chunks of all tensors are spread over all threads (many reads
+ * in flight on the NFS-over-RDMA /scratch), each row scattered to its group's slice. */
+#define LCHUNK ((size_t)8 << 20)
+static int load_flush(IkModel *m)
+{
+    const double t0 = ik_now();
+    size_t nb = 0, *cum = (size_t *)malloc(sizeof(size_t) * (npend + 1));
+    cum[0] = 0;
+    for (int i = 0; i < npend; i++) {
+        nb += (size_t)pend[i].t->nbytes;
+        cum[i + 1] = cum[i] + ((size_t)pend[i].t->nbytes + LCHUNK - 1) / LCHUNK;
+    }
+    /* fault: 2 MB steps over every slice */
+#pragma omp parallel for schedule(dynamic, 16)
+    for (size_t k = 0; k < (size_t)npend * IK_MAXG; k++) {
+        const IkMat *w = pend[k / IK_MAXG].w;
+        const int g = (int)(k % IK_MAXG);
+        if (g >= w->ng) continue;
+        const size_t sz = (size_t)(w->r0[g + 1] - w->r0[g]) * w->rb * w->nexp;
+        for (size_t o = 0; o < sz; o += (size_t)2 << 20) w->gp[g][o] = 0;
+    }
+    const double t1 = ik_now();
+    int bad = 0;
+#pragma omp parallel reduction(| : bad)
+    {
+        unsigned char *buf = (unsigned char *)malloc(LCHUNK);
+#pragma omp for schedule(dynamic, 1)
+        for (size_t ci = 0; ci < cum[npend]; ci++) {
+            int i = 0;
+            while (ci >= cum[i + 1]) i++;
+            const IkMat *w = pend[i].w;
+            const IkTensor *t = pend[i].t;
+            const size_t total = (size_t)t->nbytes, b0 = (ci - cum[i]) * LCHUNK;
+            const size_t n = total - b0 < LCHUNK ? total - b0 : LCHUNK;
+            if (!buf || ik_gguf_read(&m->g, t->shard, t->off + (int64_t)b0, (int64_t)n, buf)) { bad = 1; continue; }
+            size_t row = b0 / w->rb;
+            for (size_t p = row * w->rb; p < b0 + n; row++, p += w->rb) {
+                const int e = (int)(row / (size_t)w->out), r = (int)(row % (size_t)w->out);
+                int g = 0;
+                while (r >= w->r0[g + 1]) g++;
+                const size_t rows = (size_t)(w->r0[g + 1] - w->r0[g]);
+                unsigned char *dst = w->gp[g] + ((size_t)e * rows + (size_t)(r - w->r0[g])) * w->rb;
+                /* a row may straddle the chunk boundary: copy the part inside this chunk */
+                const size_t s0 = p < b0 ? b0 - p : 0, s1 = p + w->rb > b0 + n ? b0 + n - p : w->rb;
+                memcpy(dst + s0, buf + (p + s0 - b0), s1 - s0);
+            }
+        }
+        free(buf);
+    }
+    const double t2 = ik_now();
+    printf("ink2: %d tensors, %.2f GB: fault %.1f s, read %.1f s (%.2f GB/s)\n", npend, nb / 1e9,
+           t1 - t0, t2 - t1, nb / 1e9 / (t2 - t1));
+    free(cum);
+    npend = 0;
+    if (bad) fprintf(stderr, "ink2: weight read failed\n");
+    return bad ? -1 : 0;
 }
 
 static int load_mat(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp)
@@ -159,6 +219,9 @@ int ik_model_load(IkModel *m, const char *path)
     ik_groups_init();
     if (ik_gguf_open(&m->g, path)) return -1;
     IkGguf *g = &m->g;
+    /* INK_DROP_CACHE=1: evict the shards from the page cache, for cold-load measurements */
+    if (getenv("INK_DROP_CACHE") && atoi(getenv("INK_DROP_CACHE")) > 0)
+        for (int i = 0; i < g->nshard; i++) posix_fadvise(g->fd[i], 0, 0, POSIX_FADV_DONTNEED);
     if (strcmp(g->arch, "inkling2")) { fprintf(stderr, "ink2: architecture '%s', want inkling2\n", g->arch); return -1; }
     m->L = (int)ik_gguf_num(g, "block_count", 0);
     m->E = (int)ik_gguf_num(g, "embedding_length", 0);
@@ -246,6 +309,7 @@ int ik_model_load(IkModel *m, const char *path)
         l->probs_b = load_f32(m, NM("exp_probs_b.bias"), m->NE, 1, 1);
 #undef NM
     }
+    if (load_flush(m)) return -1;
     printf("ink2: %s | layers %d E %d heads %d/%d x %d | experts %d top%d ff %d | swa %d ext %d | vocab %d (%d) | %.2f GB\n",
            g->arch, m->L, E, H, KV, D, m->NE, m->K, m->F, m->n_swa, m->ext, m->nv, m->nvp, m->bytes / 1e9);
     return 0;
