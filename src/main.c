@@ -27,6 +27,30 @@ static int argmax(const float *x, int n)
     return b;
 }
 
+/* weight bytes streamed per token, by profile phase, summed over the groups' slices */
+static double mat_bytes(const IkMat *w, int nexp)
+{
+    double b = 0;
+    for (int g = 0; g < w->ng && w->gp[g]; g++) b += (double)ik_mat_rows(w, g) * w->rb * nexp;
+    return b;
+}
+
+static void phase_bytes(const IkModel *m, double *b)
+{
+    for (int k = 0; k < IKP_N; k++) b[k] = 0;
+    for (int il = 0; il < m->L; il++) {
+        const IkLayer *l = &m->layer[il];
+        b[IKP_PROJ] += mat_bytes(&l->wq, 1) + mat_bytes(&l->wgate, 1) + mat_bytes(&l->wk, 1) + mat_bytes(&l->wv, 1) +
+                       mat_bytes(&l->wrel, 1) + mat_bytes(&l->wsink, 1);
+        if (!l->swa) b[IKP_PROJ] += mat_bytes(&l->wkcp, 1) + mat_bytes(&l->wvcp, 1);
+        b[IKP_WO] += mat_bytes(&l->wo, 1);
+        b[IKP_ROUTER] += mat_bytes(&l->router, 1);
+        b[IKP_EXP_UP] += mat_bytes(&l->gate_up, m->K);
+        b[IKP_EXP_DOWN] += mat_bytes(&l->down, m->K);
+    }
+    b[IKP_HEAD] = mat_bytes(&m->out, 1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
@@ -105,8 +129,10 @@ int main(int argc, char **argv)
         printf("decode %d tokens: %.2f ms/tok (%.2f tok/s)\n", gen - 1, ms, 1e3 / ms);
         if (ik_prof_on) {
             const int nt = omp_get_max_threads(), n = gen - 1;
-            double tw = 0;
-            printf("profile (ms/tok): phase, wall = work+wait of thread 0, slowest thread's work (tid/group), mean work, mean wait\n");
+            double tw = 0, by[IKP_N], tb = 0;
+            phase_bytes(&m, by);
+            printf("profile (ms/tok): phase, wall = work+wait of thread 0, slowest thread's work (tid/group), mean work, mean wait,\n"
+                   "  weight GB/token, GB/s over wall and over the slowest thread's work\n");
             for (int k = 0; k < IKP_N; k++) {
                 double mx = 0, sw = 0, sx = 0;
                 int at = 0;
@@ -117,10 +143,13 @@ int main(int argc, char **argv)
                 }
                 const double wall = ik_prof_work[0][k] + ik_prof_wait[0][k];
                 tw += wall;
-                printf("  %-18s wall %7.3f  max-work %7.3f (t%3d g%d)  mean-work %7.3f  mean-wait %7.3f\n", ik_prof_name[k],
+                tb += by[k];
+                printf("  %-16s wall %6.3f  max-work %6.3f (t%3d g%d)  mean-work %6.3f  mean-wait %6.3f", ik_prof_name[k],
                        1e3 * wall / n, 1e3 * mx / n, at, ik_g.grp[at], 1e3 * sw / nt / n, 1e3 * sx / nt / n);
+                if (by[k] > 0) printf("  %5.3f GB  %6.0f / %6.0f GB/s", by[k] / 1e9, by[k] * n / wall / 1e9, by[k] * n / mx / 1e9);
+                printf("\n");
             }
-            printf("  %-18s wall %7.3f\n", "total", 1e3 * tw / n);
+            printf("  %-16s wall %6.3f  %.3f GB/token  %.0f GB/s\n", "total", 1e3 * tw / n, tb / 1e9, tb * n / tw / 1e9);
         }
     }
     ik_state_free(s);

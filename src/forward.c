@@ -152,7 +152,9 @@ static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 /* team position of the calling thread */
 typedef struct { int g, r, n; } Me;
 
-static inline void gsync(const Me *me) { ik_group_barrier(me->g, me->r, me->n); }
+/* INK_SYNC_OFF=1: timing experiment only (wrong results): no group barriers, no gathers */
+static int sync_off;
+static inline void gsync(const Me *me) { if (!sync_off) ik_group_barrier(me->g, me->r, me->n); }
 static inline int own(int c, int nch, const Me *me) { return (int)((long)c * me->n / nch) == me->r; }
 
 static inline float red(const float *st, int s, int nch)
@@ -250,7 +252,7 @@ static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi,
                    uint64_t seq, const Me *me)
 {
     const int G = ik_g.ng, g = me->g;
-    if (G == 1) return;
+    if (G == 1 || sync_off) return;
     if (me->r == 0) __atomic_store_n(&s->flag[k][g].v, seq, __ATOMIC_RELEASE);
     long tot = 0;
     for (int h = 0; h < G; h++) if (h != g) tot += (long)(hi[h] - lo[h]) * nseg;
@@ -324,6 +326,7 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
     if (act_q8 < 0) {
         const char *e = getenv("INK_EXPERT_Q8");
         act_q8 = e && atoi(e) > 0 && ik_have_q8(m->layer[0].gate_up.type);
+        sync_off = getenv("INK_SYNC_OFF") && atoi(getenv("INK_SYNC_OFF")) > 0;
     }
     const float tau = 1.0f + m->alpha * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / m->floor_)));
     /* slices of the row-split matrices, by group */
