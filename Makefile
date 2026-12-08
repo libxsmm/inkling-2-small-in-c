@@ -13,7 +13,7 @@ PYTHON  ?= /data/nfs_home/egeorgan/bitnet/BitNet/miniforge3/bin/python3
 # -ffp-contract=off: FMA only where the code asks for it, so the bit-exact gates hold
 CFLAGS  ?= -O3 $(ARCH) -fopenmp -ffp-contract=off -std=gnu11 -Wall -Wextra -Wno-unused-parameter -g
 CPPFLAGS += -Isrc -Ithird_party
-LDLIBS  += -fopenmp -lm
+LDLIBS  += -fopenmp -lnuma -lm
 
 SRC  := src/gq.c src/gguf.c src/team.c src/model.c
 OBJ  := $(SRC:src/%.c=$(BUILD)/%.o)
@@ -46,7 +46,9 @@ test: $(BIN)/test_gq $(BIN)/ink2 $(TINY)
 	$(PYTHON) tools/ink2_ref.py $(TINY) $(BUILD)/tiny_ref --ids $(IDS) > /dev/null
 	OMP_NUM_THREADS=1 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_t1 > /dev/null
 	OMP_NUM_THREADS=7 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_t7 > /dev/null
+	OMP_NUM_THREADS=7 INK_GROUPS=3 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_g3 > /dev/null
 	cmp $(BUILD)/tiny_t1.all.f32 $(BUILD)/tiny_t7.all.f32 && echo "thread-count invariance: bit-identical"
+	cmp $(BUILD)/tiny_t1.all.f32 $(BUILD)/tiny_g3.all.f32 && echo "group-count invariance: bit-identical"
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_t7.all.f32 $(BUILD)/tiny_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -3
 	@echo "make test: OK"
 

@@ -10,13 +10,26 @@
 
 #define IK_MAX_TOPK   16
 #define IK_MAX_BLOCKS 64
+#define IK_MAXG       16
 
-/* A weight matrix in its ggml layout: nexp experts x out rows x `in` weights of `type`. */
+/* A weight matrix in its ggml layout: nexp experts x out rows x `in` weights of `type`.
+ * Rows are sliced over the thread groups (one per NUMA node): group g holds rows
+ * [r0[g], r0[g+1]) of every expert at gp[g], on its own node; expert e's slice starts at
+ * gp[g] + e * (r0[g+1] - r0[g]) * rb. */
 typedef struct {
-    int type, in, out, nexp;
+    int type, in, out, nexp, ng;
     size_t rb;                       /* bytes per row */
-    const unsigned char *p;
+    int r0[IK_MAXG + 1];
+    unsigned char *gp[IK_MAXG];
 } IkMat;
+
+/* thread groups: INK_GROUPS=0 (default) one per NUMA node of the bound threads, 1 = flat */
+typedef struct {
+    int ng, node[IK_MAXG], nth[IK_MAXG], cum[IK_MAXG + 1];
+    int grp[1024], rank[1024];       /* by OpenMP thread id */
+} IkGroups;
+extern IkGroups ik_g;
+void ik_groups_init(void);
 
 typedef struct {
     int swa, ext;                    /* sliding-window layer; rel-bias extent */

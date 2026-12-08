@@ -4,6 +4,9 @@
 #define _GNU_SOURCE
 
 #include <math.h>
+#include <numa.h>
+#include <numaif.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,13 +27,52 @@ const char *const ik_prof_name[IKP_N] = {
     "router", "experts gate_up", "experts down", "moe out+conv", "lm_head"
 };
 
+/* ------------------------------------------------------------------ groups */
+IkGroups ik_g;
+
+void ik_groups_init(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    const int nth = omp_get_max_threads();
+    int node_of[1024];
+    const int ng_env = getenv("INK_GROUPS") ? atoi(getenv("INK_GROUPS")) : 0;
+    const int flat = ng_env == 1;
+#pragma omp parallel
+    node_of[omp_get_thread_num()] = flat || numa_available() < 0 ? -1 : numa_node_of_cpu(sched_getcpu());
+    /* INK_GROUPS=k >= 2: k equal groups with no NUMA binding (tests group-count invariance) */
+    if (ng_env >= 2)
+        for (int t = 0; t < nth && t < 1024; t++) node_of[t] = -2 - (int)((long)t * ng_env / nth);
+    memset(&ik_g, 0, sizeof ik_g);
+    for (int t = 0; t < nth && t < 1024; t++) {
+        int g = 0;
+        while (g < ik_g.ng && ik_g.node[g] != node_of[t]) g++;
+        if (g == ik_g.ng) {
+            if (ik_g.ng == IK_MAXG) { g = IK_MAXG - 1; }
+            else { ik_g.node[g] = node_of[t]; ik_g.ng++; }
+        }
+        ik_g.grp[t] = g;
+        ik_g.rank[t] = ik_g.nth[g]++;
+    }
+    for (int g = 0; g < ik_g.ng; g++) ik_g.cum[g + 1] = ik_g.cum[g] + ik_g.nth[g];
+    printf("ink2: %d threads in %d group(s):", nth, ik_g.ng);
+    for (int g = 0; g < ik_g.ng; g++) printf(" node %d x%d", ik_g.node[g], ik_g.nth[g]);
+    printf("\n");
+}
+
 /* ------------------------------------------------------------------ load */
-static void *alloc_big(size_t n)
+static void *alloc_node(size_t n, int node)
 {
     const size_t a = (size_t)2 << 20, sz = n ? (n + a - 1) / a * a : a;
     void *p = NULL;
     if (posix_memalign(&p, a, sz)) return NULL;
     madvise(p, sz, MADV_HUGEPAGE);
+    if (node >= 0) {
+        unsigned long mask[16] = { 0 };
+        mask[node / 64] |= 1ul << (node % 64);
+        if (mbind(p, sz, MPOL_BIND, mask, 1024, 0)) perror("mbind");
+    }
     return p;
 }
 
@@ -52,7 +94,7 @@ static const IkTensor *need(IkModel *m, const char *name, int type, int64_t ne0,
     return t;
 }
 
-static int load_mat(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp)
+static int load_mat_g(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp, int split)
 {
     const IkTensor *t = need(m, name, -1, in, out, nexp);
     if (!t) return -1;
@@ -61,13 +103,36 @@ static int load_mat(IkModel *m, IkMat *w, const char *name, int in, int out, int
         fprintf(stderr, "ink2: %s: type %s has no kernel\n", name, ik_type_name(t->type));
         return -1;
     }
-    unsigned char *p = (unsigned char *)alloc_big((size_t)t->nbytes);
-    if (!p || ik_gguf_read(&m->g, t->shard, t->off, t->nbytes, p)) { fprintf(stderr, "ink2: read %s failed\n", name); return -1; }
+    memset(w, 0, sizeof *w);
     w->type = t->type; w->in = in; w->out = out; w->nexp = nexp;
     w->rb = ik_row_bytes(t->type, in);
-    w->p = p;
+    w->ng = split ? ik_g.ng : 1;
+    /* rows by thread share, so every group streams about the same bytes */
+    for (int g = 0; g <= w->ng; g++)
+        w->r0[g] = split ? (int)((long)out * ik_g.cum[g] / ik_g.cum[ik_g.ng]) : (g ? out : 0);
+    int bad = 0;
+    for (int g = 0; g < w->ng; g++) {
+        const size_t rows = (size_t)(w->r0[g + 1] - w->r0[g]);
+        w->gp[g] = (unsigned char *)alloc_node(rows * w->rb * nexp, split && ik_g.node[g] >= 0 ? ik_g.node[g] : -1);
+        if (!w->gp[g]) return -1;
+    }
+    /* one read per (group, expert): rows [r0, r1) of expert e are contiguous in the file */
+#pragma omp parallel for schedule(dynamic, 1) collapse(2) reduction(| : bad)
+    for (int g = 0; g < w->ng; g++)
+        for (int e = 0; e < nexp; e++) {
+            const size_t rows = (size_t)(w->r0[g + 1] - w->r0[g]);
+            if (!rows) continue;
+            const int64_t off = t->off + ((int64_t)e * out + w->r0[g]) * (int64_t)w->rb;
+            bad |= ik_gguf_read(&m->g, t->shard, off, (int64_t)(rows * w->rb), w->gp[g] + (size_t)e * rows * w->rb) != 0;
+        }
+    if (bad) { fprintf(stderr, "ink2: read %s failed\n", name); return -1; }
     m->bytes += (size_t)t->nbytes;
     return 0;
+}
+
+static int load_mat(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp)
+{
+    return load_mat_g(m, w, name, in, out, nexp, 1);
 }
 
 /* small tensor of any float type -> fp32 */
@@ -91,6 +156,7 @@ static float *load_f32(IkModel *m, const char *name, int64_t ne0, int64_t ne1, i
 int ik_model_load(IkModel *m, const char *path)
 {
     memset(m, 0, sizeof *m);
+    ik_groups_init();
     if (ik_gguf_open(&m->g, path)) return -1;
     IkGguf *g = &m->g;
     if (strcmp(g->arch, "inkling2")) { fprintf(stderr, "ink2: architecture '%s', want inkling2\n", g->arch); return -1; }
@@ -130,7 +196,7 @@ int ik_model_load(IkModel *m, const char *path)
         return -1;
     }
     const int E = m->E, H = m->H, KV = m->KV, D = m->D, R = m->R, NC = m->NC, KVD = KV * D;
-    if (load_mat(m, &m->embd, "token_embd.weight", E, m->nvp, 1) || load_mat(m, &m->out, "output.weight", E, m->nvp, 1)) return -1;
+    if (load_mat_g(m, &m->embd, "token_embd.weight", E, m->nvp, 1, 0) || load_mat(m, &m->out, "output.weight", E, m->nvp, 1)) return -1;
     LF(m->embd_norm, "token_embd_norm.weight", E, 1);
     LF(m->out_norm, "output_norm.weight", E, 1);
     LF(m->out_res_q, "output_res_query.weight", E, 1);
@@ -316,30 +382,35 @@ static void team_mix(IkState *s, const IkModel *m, const float *q, int nq, float
         }
 }
 
-/* GEMV jobs split over the team by weight bytes, each thread one contiguous byte range. */
+/* GEMV jobs. Thread t of group g computes rows of group g's slice of every job matrix (its
+ * own NUMA node's memory), the group's threads splitting the slices' bytes evenly. */
 typedef struct { const IkMat *w; int e; const float *x; const int8_t *xq; const float *xd; float *y; } Job;
 
 static int act_q8 = -1;
 
 static void run_jobs(const Job *j, int n)
 {
+    const int tid = ik_tid(), g = ik_g.grp[tid], t = ik_g.rank[tid], p = ik_g.nth[g];
     size_t total = 0;
-    for (int i = 0; i < n; i++) total += (size_t)j[i].w->out * j[i].w->rb;
-    const int t = ik_tid(), p = ik_nth();
+    for (int i = 0; i < n; i++)
+        total += (size_t)(j[i].w->r0[g + 1] - j[i].w->r0[g]) * j[i].w->rb;
     const size_t lo = total * (size_t)t / (size_t)p, hi = total * (size_t)(t + 1) / (size_t)p;
     size_t base = 0;
     for (int i = 0; i < n; i++) {
         const IkMat *w = j[i].w;
-        const size_t sz = (size_t)w->out * w->rb;
+        const int gr0 = w->r0[g], nr = w->r0[g + 1] - gr0;
+        const size_t sz = (size_t)nr * w->rb;
         if (base + sz > lo && base < hi) {
-            /* rows whose first byte lies in [lo, hi) */
+            /* local rows whose first byte lies in [lo, hi) */
             const long r0 = lo <= base ? 0 : (long)((lo - base + w->rb - 1) / w->rb);
-            long r1 = hi >= base + sz ? w->out : (long)((hi - base + w->rb - 1) / w->rb);
-            if (r1 > w->out) r1 = w->out;
-            const unsigned char *W = w->p + (size_t)j[i].e * w->out * w->rb;
+            long r1 = hi >= base + sz ? nr : (long)((hi - base + w->rb - 1) / w->rb);
+            if (r1 > nr) r1 = nr;
+            /* kernels index rows from W's row 0 and write y[row]: shift both to the slice */
+            const unsigned char *W = w->gp[g] + (size_t)j[i].e * nr * w->rb;
+            float *y = j[i].y + gr0;
             if (r0 < r1) {
-                if (j[i].xq) ik_rows_q8(w->type, j[i].y, j[i].xq, j[i].xd, W, w->in, (int)r0, (int)r1);
-                else ik_rows(w->type, j[i].y, j[i].x, W, w->in, (int)r0, (int)r1);
+                if (j[i].xq) ik_rows_q8(w->type, y, j[i].xq, j[i].xd, W, w->in, (int)r0, (int)r1);
+                else ik_rows(w->type, y, j[i].x, W, w->in, (int)r0, (int)r1);
             }
         }
         base += sz;
@@ -395,7 +466,7 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
         double tp_ = ik_prof_on ? ik_now() : 0;
         long lo, hi;
         /* embedding: row lookup, then RMS norm */
-        if (ik_tid() == 0) ik_dequant(m->embd.type, m->embd.p + (size_t)token * m->embd.rb, s->o, E);
+        if (ik_tid() == 0) ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)token * m->embd.rb, s->o, E);
         ik_sync();
         team_rmsnorm(s->cur, s->o, m->embd_norm, E, m->eps);
         ik_sync();

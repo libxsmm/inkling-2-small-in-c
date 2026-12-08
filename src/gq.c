@@ -587,12 +587,48 @@ static void iq3xxs_rows_q8(float *y, const int8_t *xq, const float *dx, const vo
         y[o] = _mm512_reduce_add_ps(facc);
     }
 }
+
+/* 64 weights (two 32-blocks) per step: codebook values by vpshufb, |w| x sign-applied x by
+ * vpdpbusd, the 6-bit block scales (ls - 32) as integers, d * dx once per 256 */
+static void iq4xs_rows_q8(float *y, const int8_t *xq, const float *dx, const void *W, int in, int o0, int o1)
+{
+    const size_t rb = ik_row_bytes(IK_IQ4_XS, in);
+    const __m512i kv = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)kvalues_iq4nl));
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    for (int o = o0; o < o1; o++) {
+        const BIQ4XS *b = (const BIQ4XS *)((const unsigned char *)W + (size_t)o * rb);
+        __m512 facc = _mm512_setzero_ps();
+        for (int i = 0; i < in; i += IK_QK, b++) {
+            _mm_prefetch((const char *)b + IK_PF_IQ, _MM_HINT_T0);
+            _mm_prefetch((const char *)b + IK_PF_IQ + 64, _MM_HINT_T0);
+            _mm_prefetch((const char *)b + IK_PF_IQ + 128, _MM_HINT_T0);
+            __m512i iacc = _mm512_setzero_si512();
+            for (int j = 0; j < 4; j++) {
+                const __m256i q = _mm256_loadu_si256((const __m256i *)(b->qs + 32 * j));
+                const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(q, m4)),
+                                                      _mm256_and_si256(_mm256_srli_epi16(q, 4), m4), 1);
+                /* [lo0 lo1 hi0 hi1] -> [lo0 hi0 lo1 hi1]: weights 64j .. 64j+63 in order */
+                const __m512i w = _mm512_shuffle_epi8(kv, _mm512_shuffle_i64x2(lh, lh, _MM_SHUFFLE(3, 1, 2, 0)));
+                const __m512i xv = _mm512_loadu_si512((const void *)(xq + i + 64 * j));
+                const __m512i xs = _mm512_mask_sub_epi8(xv, _mm512_movepi8_mask(w), _mm512_setzero_si512(), xv);
+                const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), xs);
+                const int ib = 2 * j;
+                const int s0 = (((b->scales_l[ib / 2] >> 0) & 0xf) | (((b->scales_h >> 2 * ib) & 3) << 4)) - 32;
+                const int s1 = (((b->scales_l[ib / 2] >> 4) & 0xf) | (((b->scales_h >> 2 * (ib + 1)) & 3) << 4)) - 32;
+                iacc = _mm512_add_epi32(iacc, _mm512_mullo_epi32(dp, _mm512_setr_epi32(
+                    s0, s0, s0, s0, s0, s0, s0, s0, s1, s1, s1, s1, s1, s1, s1, s1)));
+            }
+            facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc), _mm512_set1_ps(h2f(b->d) * dx[i / IK_QK]), facc);
+        }
+        y[o] = _mm512_reduce_add_ps(facc);
+    }
+}
 #endif /* IK_VNNI */
 
 int ik_have_q8(int t)
 {
 #if defined(IK_VNNI)
-    return t == IK_IQ2_XS || t == IK_IQ3_XXS;
+    return t == IK_IQ2_XS || t == IK_IQ3_XXS || t == IK_IQ4_XS;
 #else
     (void)t;
     return 0;
@@ -604,6 +640,7 @@ void ik_rows_q8(int t, float *y, const int8_t *xq, const float *dx, const void *
 #if defined(IK_VNNI)
     if (t == IK_IQ2_XS) { iq2xs_rows_q8(y, xq, dx, W, in, o0, o1); return; }
     if (t == IK_IQ3_XXS) { iq3xxs_rows_q8(y, xq, dx, W, in, o0, o1); return; }
+    if (t == IK_IQ4_XS) { iq4xs_rows_q8(y, xq, dx, W, in, o0, o1); return; }
 #endif
     (void)t; (void)y; (void)xq; (void)dx; (void)W; (void)in; (void)o0; (void)o1;
 }
