@@ -4,6 +4,7 @@
 #include "gq.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ggml_iq_grids.h"
@@ -29,13 +30,17 @@ _Static_assert(sizeof(BIQ2XS) == 74, "iq2_xs");
 _Static_assert(sizeof(BIQ3XXS) == 98, "iq3_xxs");
 _Static_assert(sizeof(BIQ4XS) == 136, "iq4_xs");
 
-/* prefetch distances (bytes): dense rows, and the expert streams (short, scattered) */
-#ifndef IK_PF
-#define IK_PF 512
-#endif
-#ifndef IK_PF_IQ
-#define IK_PF_IQ 4096
-#endif
+/* prefetch distances (bytes): dense rows, and the expert streams (short, scattered);
+ * INK_PF / INK_PF_IQ override them (see ik_gq_init) */
+int ik_pf = 1024, ik_pf_iq = 1024;   /* GNR sweep (job 423102) best */
+#define IK_PF ik_pf
+#define IK_PF_IQ ik_pf_iq
+
+void ik_gq_init(void)
+{
+    if (getenv("INK_PF")) ik_pf = atoi(getenv("INK_PF"));
+    if (getenv("INK_PF_IQ")) ik_pf_iq = atoi(getenv("INK_PF_IQ"));
+}
 
 const char *ik_type_name(int t)
 {

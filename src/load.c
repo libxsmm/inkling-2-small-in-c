@@ -210,6 +210,7 @@ static float *load_f32(IkModel *m, const char *name, int64_t ne0, int64_t ne1, i
 int ik_model_load(IkModel *m, const char *path)
 {
     memset(m, 0, sizeof *m);
+    ik_gq_init();
     ik_groups_init();
     if (ik_gguf_open(&m->g, path)) return -1;
     IkGguf *g = &m->g;

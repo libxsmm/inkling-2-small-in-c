@@ -44,6 +44,10 @@ static inline size_t ik_row_bytes(int t, int64_t in)
 
 const char *ik_type_name(int t);
 
+/* prefetch distances in bytes ahead of the weight stream; ik_gq_init reads INK_PF, INK_PF_IQ */
+extern int ik_pf, ik_pf_iq;
+void ik_gq_init(void);
+
 /* Dequantise n weights (a block multiple) of type t to fp32, exactly as ggml does. */
 void ik_dequant(int t, const void *src, float *dst, int64_t n);
 
