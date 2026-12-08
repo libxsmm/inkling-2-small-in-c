@@ -1,0 +1,640 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* model.c - Inkling-2 weights from GGUF, decode state, and the one-token forward step.
+ * The executable spec is tools/ink2_ref.py (validated against llama.cpp's inkling2 graph). */
+#define _GNU_SOURCE
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "gq.h"
+#include "ink2.h"
+#include "team.h"
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+int ik_prof_on;
+double ik_prof_s[IKP_N];
+const char *const ik_prof_name[IKP_N] = {
+    "embed", "attnres mix+norms", "qkv proj", "qkv post", "attention", "attn out+conv",
+    "router", "experts gate_up", "experts down", "moe out+conv", "lm_head"
+};
+
+/* ------------------------------------------------------------------ load */
+static void *alloc_big(size_t n)
+{
+    const size_t a = (size_t)2 << 20, sz = n ? (n + a - 1) / a * a : a;
+    void *p = NULL;
+    if (posix_memalign(&p, a, sz)) return NULL;
+    madvise(p, sz, MADV_HUGEPAGE);
+    return p;
+}
+
+static const IkTensor *need(IkModel *m, const char *name, int type, int64_t ne0, int64_t ne1, int64_t ne2)
+{
+    const IkTensor *t = ik_gguf_find(&m->g, name);
+    if (!t) { fprintf(stderr, "ink2: missing tensor %s\n", name); return NULL; }
+    if (t->ne[0] != ne0 || t->ne[1] != ne1 || t->ne[2] != ne2 || t->ne[3] != 1) {
+        fprintf(stderr, "ink2: %s has shape [%lld %lld %lld %lld], want [%lld %lld %lld]\n", name,
+                (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
+                (long long)ne0, (long long)ne1, (long long)ne2);
+        return NULL;
+    }
+    if (type >= 0 && t->type != type) {
+        fprintf(stderr, "ink2: %s is %s, want %s\n", name, ik_type_name(t->type), ik_type_name(type));
+        return NULL;
+    }
+    if (t->nbytes < 0) { fprintf(stderr, "ink2: %s: unsupported type %d\n", name, t->type); return NULL; }
+    return t;
+}
+
+static int load_mat(IkModel *m, IkMat *w, const char *name, int in, int out, int nexp)
+{
+    const IkTensor *t = need(m, name, -1, in, out, nexp);
+    if (!t) return -1;
+    if (t->type != IK_F32 && t->type != IK_BF16 && t->type != IK_Q8_0 && t->type != IK_Q6_K &&
+        t->type != IK_Q5_K && t->type != IK_IQ2_XS && t->type != IK_IQ3_XXS && t->type != IK_IQ4_XS) {
+        fprintf(stderr, "ink2: %s: type %s has no kernel\n", name, ik_type_name(t->type));
+        return -1;
+    }
+    unsigned char *p = (unsigned char *)alloc_big((size_t)t->nbytes);
+    if (!p || ik_gguf_read(&m->g, t->shard, t->off, t->nbytes, p)) { fprintf(stderr, "ink2: read %s failed\n", name); return -1; }
+    w->type = t->type; w->in = in; w->out = out; w->nexp = nexp;
+    w->rb = ik_row_bytes(t->type, in);
+    w->p = p;
+    m->bytes += (size_t)t->nbytes;
+    return 0;
+}
+
+/* small tensor of any float type -> fp32 */
+static float *load_f32(IkModel *m, const char *name, int64_t ne0, int64_t ne1, int optional)
+{
+    const IkTensor *t = ik_gguf_find(&m->g, name);
+    if (!t && optional) return NULL;
+    t = need(m, name, -1, ne0, ne1, 1);
+    if (!t) return NULL;
+    void *raw = malloc((size_t)t->nbytes);
+    float *f = (float *)malloc(sizeof(float) * (size_t)(ne0 * ne1));
+    if (!raw || !f || ik_gguf_read(&m->g, t->shard, t->off, t->nbytes, raw)) { free(raw); free(f); return NULL; }
+    ik_dequant(t->type, raw, f, ne0 * ne1);
+    free(raw);
+    m->bytes += (size_t)t->nbytes;
+    return f;
+}
+
+#define LF(dst, name, n0, n1) do { if (!((dst) = load_f32(m, name, n0, n1, 0))) return -1; } while (0)
+
+int ik_model_load(IkModel *m, const char *path)
+{
+    memset(m, 0, sizeof *m);
+    if (ik_gguf_open(&m->g, path)) return -1;
+    IkGguf *g = &m->g;
+    if (strcmp(g->arch, "inkling2")) { fprintf(stderr, "ink2: architecture '%s', want inkling2\n", g->arch); return -1; }
+    m->L = (int)ik_gguf_num(g, "block_count", 0);
+    m->E = (int)ik_gguf_num(g, "embedding_length", 0);
+    m->H = (int)ik_gguf_num(g, "attention.head_count", 0);
+    m->KV = (int)ik_gguf_num(g, "attention.head_count_kv", 0);
+    m->D = (int)ik_gguf_num(g, "attention.key_length", 0);
+    m->NE = (int)ik_gguf_num(g, "expert_count", 0);
+    m->K = (int)ik_gguf_num(g, "expert_used_count", 0);
+    m->F = (int)ik_gguf_num(g, "expert_feed_forward_length", 0);
+    m->R = (int)ik_gguf_num(g, "attention.relative_length", 0);
+    m->ext = (int)ik_gguf_num(g, "attention.relative_extent", 0);
+    m->n_swa = (int)ik_gguf_num(g, "attention.sliding_window", 0);
+    m->NC = (int)ik_gguf_num(g, "shortconv.l_cache", 0);
+    m->bs = (int)ik_gguf_num(g, "attn_res.block_size", 0);
+    m->nv = (int)ik_gguf_num(g, "vocab_size_unpadded", 0);
+    m->nvp = (int)ik_gguf_num(g, "vocab_size", 0);
+    m->eps = (float)ik_gguf_num(g, "attention.layer_norm_rms_epsilon", 0);
+    m->qk_clip = (float)ik_gguf_num(g, "attention.qk_clip", 0);
+    m->rel_clip = (float)ik_gguf_num(g, "attention.relative_clip", 0);
+    m->floor_ = (float)ik_gguf_num(g, "attention.log_scale_floor", 0);
+    m->alpha = (float)ik_gguf_num(g, "attention.log_scale_alpha", -1);
+    m->beta = (float)ik_gguf_num(g, "activation.situ_beta", 0);
+    m->lbeta = (float)ik_gguf_num(g, "activation.situ_linear_beta", 0);
+    m->wscale = (float)ik_gguf_num(g, "expert_weights_scale", 1.0);
+    m->cap = (float)ik_gguf_num(g, "final_logit_softcapping", 0.0);
+    char key[192];
+    snprintf(key, sizeof key, "%s.attention.sliding_window_pattern", g->arch);
+    const IkKv *pat = ik_gguf_kv(g, key);
+    if (m->L <= 0 || m->E <= 0 || m->H <= 0 || m->KV <= 0 || m->H % m->KV || m->D <= 0 || m->NE <= 0 ||
+        m->K <= 0 || m->K > IK_MAX_TOPK || m->K > m->NE || m->F <= 0 || m->R <= 0 || m->ext <= 0 ||
+        m->n_swa <= 0 || m->NC < 2 || m->bs <= 0 || m->L / m->bs + 2 > IK_MAX_BLOCKS || m->nv <= 0 ||
+        m->nvp < m->nv || m->eps <= 0 || m->qk_clip <= 0 || m->rel_clip <= 0 || m->floor_ <= 0 ||
+        m->alpha < 0 || m->beta <= 0 || !pat || !pat->a || pat->na != m->L) {
+        fprintf(stderr, "ink2: metadata does not describe a usable inkling2 model\n");
+        return -1;
+    }
+    const int E = m->E, H = m->H, KV = m->KV, D = m->D, R = m->R, NC = m->NC, KVD = KV * D;
+    if (load_mat(m, &m->embd, "token_embd.weight", E, m->nvp, 1) || load_mat(m, &m->out, "output.weight", E, m->nvp, 1)) return -1;
+    LF(m->embd_norm, "token_embd_norm.weight", E, 1);
+    LF(m->out_norm, "output_norm.weight", E, 1);
+    LF(m->out_res_q, "output_res_query.weight", E, 1);
+    m->layer = (IkLayer *)calloc((size_t)m->L, sizeof(IkLayer));
+    if (!m->layer) return -1;
+    for (int il = 0; il < m->L; il++) {
+        IkLayer *l = &m->layer[il];
+        char n[160];
+#define NM(s) (snprintf(n, sizeof n, "blk.%d.%s", il, s), n)
+        l->swa = (int)pat->a[il];
+        l->ext = l->swa ? m->n_swa : m->ext;
+        if (load_mat(m, &l->wq, NM("attn_q.weight"), E, H * D, 1) ||
+            load_mat(m, &l->wk, NM("attn_k.weight"), E, KVD, 1) ||
+            load_mat(m, &l->wv, NM("attn_v.weight"), E, KVD, 1) ||
+            load_mat(m, &l->wo, NM("attn_output.weight"), H * D, E, 1) ||
+            load_mat(m, &l->wgate, NM("attn_gate.weight"), E, H * D, 1) ||
+            load_mat(m, &l->wrel, NM("attn_rel.weight"), E, R * H, 1) ||
+            load_mat(m, &l->wsink, NM("attn_sink_proj.weight"), E, H, 1) ||
+            load_mat(m, &l->router, NM("ffn_gate_inp.weight"), E, m->NE, 1) ||
+            load_mat(m, &l->gate_up, NM("ffn_gate_up_exps.weight"), E, 2 * m->F, m->NE) ||
+            load_mat(m, &l->down, NM("ffn_down_exps.weight"), m->F, E, m->NE))
+            return -1;
+        if (l->router.type != IK_F32) { fprintf(stderr, "ink2: router must be F32\n"); return -1; }
+        LF(l->q_clip, NM("attn_q_clip.weight"), D, H);
+        LF(l->rel_clip, NM("attn_rel_clip.weight"), R, H);
+        LF(l->rel_bias, NM("attn_rel_bias.weight"), R, l->ext);
+        LF(l->k_conv, NM("attn_k_conv.weight"), NC, KVD);
+        LF(l->v_conv, NM("attn_v_conv.weight"), NC, KVD);
+        LF(l->post_conv, NM("attn_post_conv.weight"), NC, E);
+        LF(l->ffn_conv, NM("ffn_post_conv.weight"), NC, E);
+        if (l->swa) {
+            LF(l->attn_norm, NM("attn_norm.weight"), E, 1);
+        } else {
+            LF(l->q_norm, NM("attn_q_inp_norm.weight"), E, 1);
+            LF(l->k_norm, NM("attn_k_inp_norm.weight"), E, 1);
+            LF(l->v_norm, NM("attn_v_inp_norm.weight"), E, 1);
+            if (load_mat(m, &l->wkcp, NM("attn_k_conv_proj.weight"), E, NC * KV, 1) ||
+                load_mat(m, &l->wvcp, NM("attn_v_conv_proj.weight"), E, NC * KV, 1))
+                return -1;
+        }
+        if (il > 0) {
+            l->n_attn_q = l->swa ? 1 : 3;
+            LF(l->attn_res_q, NM("attn_res_query.weight"), E, l->n_attn_q);
+        }
+        LF(l->ffn_res_q, NM("ffn_res_query.weight"), E, 1);
+        LF(l->ffn_norm, NM("ffn_norm.weight"), E, 1);
+        l->probs_b = load_f32(m, NM("exp_probs_b.bias"), m->NE, 1, 1);
+#undef NM
+    }
+    printf("ink2: %s | layers %d E %d heads %d/%d x %d | experts %d top%d ff %d | swa %d ext %d | vocab %d (%d) | %.2f GB\n",
+           g->arch, m->L, E, H, KV, D, m->NE, m->K, m->F, m->n_swa, m->ext, m->nv, m->nvp, m->bytes / 1e9);
+    return 0;
+}
+
+void ik_model_free(IkModel *m)
+{
+    /* process-lifetime weights; only the file handles are released */
+    ik_gguf_close(&m->g);
+}
+
+/* ------------------------------------------------------------------ state */
+struct IkState {
+    int ctx, pos, chist;                 /* chist: conv channels per layer */
+    float **kc, **vc;                    /* [L] -> [cap][KVD] */
+    int *cap;                            /* KV slots per layer */
+    float *hist;                         /* [L][chist][NC-1], oldest first */
+    /* step scratch, shared by the team */
+    float *cur, *blk, *bnorm, *curn, *in3, *xq, *xk, *xv, *q, *gate, *kr, *vr, *rel, *sink, *kdyn, *vdyn;
+    float *att, *o, *h, *rlog, *gu, *act, *ye, *logits;
+    float *score;                        /* [nth][ctx] attention scratch */
+    int8_t *xqq, *actq;
+    float *xqd, *actd;
+    int nb, sel[IK_MAX_TOPK];
+    float wsel[IK_MAX_TOPK];
+};
+
+int ik_state_pos(const IkState *s) { return s->pos; }
+
+static float *fz(size_t n)
+{
+    float *p = NULL;
+    if (posix_memalign((void **)&p, 64, (n ? n : 1) * sizeof(float))) return NULL;
+    memset(p, 0, (n ? n : 1) * sizeof(float));
+    return p;
+}
+
+IkState *ik_state_new(const IkModel *m, int ctx)
+{
+    IkState *s = (IkState *)calloc(1, sizeof *s);
+    const int L = m->L, E = m->E, KVD = m->KV * m->D, HD = m->H * m->D;
+    s->ctx = ctx;
+    s->chist = 2 * KVD + 2 * E;
+    s->kc = (float **)calloc((size_t)L, sizeof(float *));
+    s->vc = (float **)calloc((size_t)L, sizeof(float *));
+    s->cap = (int *)calloc((size_t)L, sizeof(int));
+    for (int il = 0; il < L; il++) {
+        s->cap[il] = m->layer[il].swa && m->n_swa < ctx ? m->n_swa : ctx;
+        s->kc[il] = fz((size_t)s->cap[il] * KVD);
+        s->vc[il] = fz((size_t)s->cap[il] * KVD);
+    }
+    s->hist = fz((size_t)L * s->chist * (m->NC - 1));
+    s->cur = fz(E); s->blk = fz((size_t)IK_MAX_BLOCKS * E); s->bnorm = fz((size_t)IK_MAX_BLOCKS * E);
+    s->curn = fz(E); s->in3 = fz(3 * (size_t)E); s->xq = fz(E); s->xk = fz(E); s->xv = fz(E);
+    s->q = fz(HD); s->gate = fz(HD); s->kr = fz(KVD); s->vr = fz(KVD); s->rel = fz((size_t)m->R * m->H);
+    s->sink = fz(m->H); s->kdyn = fz((size_t)m->NC * m->KV); s->vdyn = fz((size_t)m->NC * m->KV);
+    s->att = fz(HD); s->o = fz(E); s->h = fz(E); s->rlog = fz(m->NE);
+    s->gu = fz((size_t)m->K * 2 * m->F); s->act = fz((size_t)m->K * m->F); s->ye = fz((size_t)m->K * E);
+    s->logits = fz(m->nvp);
+    s->score = fz((size_t)omp_get_max_threads() * (ctx + 1));
+    s->xqq = (int8_t *)malloc((size_t)E); s->xqd = fz(E / IK_QK + 1);
+    s->actq = (int8_t *)malloc((size_t)m->K * m->F); s->actd = fz((size_t)m->K * (m->F / IK_QK + 1));
+    return s;
+}
+
+void ik_state_free(IkState *s)
+{
+    (void)s;   /* process lifetime */
+}
+
+/* ------------------------------------------------------------------ helpers */
+/* deterministic dot: the GEMV lane scheme, n % 64 == 0 */
+static float dotf(const float *a, const float *b, int n)
+{
+#if defined(__AVX512F__)
+    if (n % 64 == 0) {
+        __m512 c[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
+        for (int i = 0; i < n; i += 64)
+            for (int k = 0; k < 4; k++) c[k] = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16 * k), _mm512_loadu_ps(b + i + 16 * k), c[k]);
+        const __m512 s = _mm512_add_ps(_mm512_add_ps(c[0], c[1]), _mm512_add_ps(c[2], c[3]));
+        const __m256 h = _mm256_add_ps(_mm512_castps512_ps256(s), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s), 1)));
+        __m128 q = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+        q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+        q = _mm_add_ss(q, _mm_shuffle_ps(q, q, 1));
+        return _mm_cvtss_f32(q);
+    }
+#endif
+    float acc = 0.0f;
+    for (int i = 0; i < n; i++) acc = fmaf(a[i], b[i], acc);
+    return acc;
+}
+
+static inline float rms_inv(const float *x, int n, float eps)
+{
+    return 1.0f / sqrtf(dotf(x, x, n) / (float)n + eps);
+}
+
+/* every thread computes the full statistic; each writes its slice. No barrier. */
+static void team_rmsnorm(float *dst, const float *src, const float *w, int n, float eps)
+{
+    const float inv = rms_inv(src, n, eps);
+    long lo, hi;
+    ik_split(n, &lo, &hi);
+    if (w) for (long i = lo; i < hi; i++) dst[i] = src[i] * inv * w[i];
+    else   for (long i = lo; i < hi; i++) dst[i] = src[i] * inv;
+}
+
+static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+/* depth attention: out[j] = sum_s softmax_s(q_j . S_s / sqrt(E)) S_s, S = [bnorm[0..nb), curn].
+ * Every thread computes the scores; each writes its slice. Needs curn/bnorm complete. */
+static void team_mix(IkState *s, const IkModel *m, const float *q, int nq, float *out)
+{
+    const int E = m->E, ns = s->nb + 1;
+    float p[3][IK_MAX_BLOCKS + 1];
+    const float sc = 1.0f / sqrtf((float)E);
+    for (int j = 0; j < nq; j++) {
+        float mx = -INFINITY, sum = 0.0f;
+        for (int t = 0; t < ns; t++) {
+            const float *S = t < s->nb ? s->bnorm + (size_t)t * E : s->curn;
+            p[j][t] = dotf(q + (size_t)j * E, S, E) * sc;
+            mx = fmaxf(mx, p[j][t]);
+        }
+        for (int t = 0; t < ns; t++) { p[j][t] = expf(p[j][t] - mx); sum += p[j][t]; }
+        for (int t = 0; t < ns; t++) p[j][t] /= sum;
+    }
+    long lo, hi;
+    ik_split(E, &lo, &hi);
+    for (int j = 0; j < nq; j++)
+        for (long i = lo; i < hi; i++) {
+            float acc = 0.0f;
+            for (int t = 0; t < ns; t++) acc += p[j][t] * (t < s->nb ? s->bnorm[(size_t)t * E + i] : s->curn[i]);
+            out[(size_t)j * E + i] = acc;
+        }
+}
+
+/* GEMV jobs split over the team by weight bytes, each thread one contiguous byte range. */
+typedef struct { const IkMat *w; int e; const float *x; const int8_t *xq; const float *xd; float *y; } Job;
+
+static int act_q8 = -1;
+
+static void run_jobs(const Job *j, int n)
+{
+    size_t total = 0;
+    for (int i = 0; i < n; i++) total += (size_t)j[i].w->out * j[i].w->rb;
+    const int t = ik_tid(), p = ik_nth();
+    const size_t lo = total * (size_t)t / (size_t)p, hi = total * (size_t)(t + 1) / (size_t)p;
+    size_t base = 0;
+    for (int i = 0; i < n; i++) {
+        const IkMat *w = j[i].w;
+        const size_t sz = (size_t)w->out * w->rb;
+        if (base + sz > lo && base < hi) {
+            /* rows whose first byte lies in [lo, hi) */
+            const long r0 = lo <= base ? 0 : (long)((lo - base + w->rb - 1) / w->rb);
+            long r1 = hi >= base + sz ? w->out : (long)((hi - base + w->rb - 1) / w->rb);
+            if (r1 > w->out) r1 = w->out;
+            const unsigned char *W = w->p + (size_t)j[i].e * w->out * w->rb;
+            if (r0 < r1) {
+                if (j[i].xq) ik_rows_q8(w->type, j[i].y, j[i].xq, j[i].xd, W, w->in, (int)r0, (int)r1);
+                else ik_rows(w->type, j[i].y, j[i].x, W, w->in, (int)r0, (int)r1);
+            }
+        }
+        base += sz;
+    }
+}
+
+/* causal short conv of channels [c0, c1) with the layer history; dyn adds per-head taps */
+static void conv_ch(float *y, const float *x, const float *w, float *hist, const float *dyn, int cph,
+                    int NC, int c0, int c1)
+{
+    const float sc = 1.0f / sqrtf((float)((dyn ? 2 : 1) * NC + 1));
+    float win[16];
+    for (int c = c0; c < c1; c++) {
+        float *hc = hist + (size_t)c * (NC - 1);
+        for (int k = 0; k < NC - 1; k++) win[k] = hc[k];
+        win[NC - 1] = x[c];
+        float acc = 0.0f;
+        for (int k = 0; k < NC; k++) acc += win[k] * w[(size_t)c * NC + k];
+        if (dyn) {
+            const float *d = dyn + (size_t)(c / cph) * NC;
+            for (int lag = 0; lag < NC; lag++) acc += win[NC - 1 - lag] * d[lag];
+        }
+        for (int k = 0; k < NC - 1; k++) hc[k] = win[k + 1];
+        y[c] = (x[c] + acc) * sc;
+    }
+}
+
+static inline void clip_vec(float *x, int n, float t)
+{
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const float inv = 1.0f / fmaxf(sqrtf(ss), t);
+    for (int i = 0; i < n; i++) x[i] = x[i] * inv * t;
+}
+
+#define PROF(ph) do { if (ik_prof_on && ik_tid() == 0) { const double t_ = ik_now(); ik_prof_s[ph] += t_ - tp_; tp_ = t_; } } while (0)
+
+/* ------------------------------------------------------------------ forward */
+const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits)
+{
+    const int E = m->E, H = m->H, KV = m->KV, D = m->D, R = m->R, NC = m->NC, F = m->F, K = m->K;
+    const int KVD = KV * D, HD = H * D, pos = s->pos, g = H / KV;
+    if (pos >= s->ctx || token < 0 || token >= m->nvp) return NULL;
+    if (act_q8 < 0) {
+        const char *e = getenv("INK_EXPERT_Q8");
+        act_q8 = e && atoi(e) > 0 && ik_have_q8(m->layer[0].gate_up.type);
+    }
+    const float tau = 1.0f + m->alpha * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / m->floor_)));
+    s->nb = 0;
+
+#pragma omp parallel
+    {
+        double tp_ = ik_prof_on ? ik_now() : 0;
+        long lo, hi;
+        /* embedding: row lookup, then RMS norm */
+        if (ik_tid() == 0) ik_dequant(m->embd.type, m->embd.p + (size_t)token * m->embd.rb, s->o, E);
+        ik_sync();
+        team_rmsnorm(s->cur, s->o, m->embd_norm, E, m->eps);
+        ik_sync();
+        PROF(IKP_EMBED);
+
+        for (int il = 0; il < m->L; il++) {
+            const IkLayer *l = &m->layer[il];
+            float *hist = s->hist + (size_t)il * s->chist * (NC - 1);
+            /* ---- attention inputs: depth mix over the blocks, then the input norms */
+            const float *in[3] = { s->cur, s->cur, s->cur };
+            if (l->attn_res_q) {
+                team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
+                ik_sync();
+                team_mix(s, m, l->attn_res_q, l->n_attn_q, s->in3);
+                ik_sync();
+                for (int j = 0; j < 3; j++) in[j] = s->in3 + (size_t)(l->swa ? 0 : j) * E;
+            }
+            if (l->swa) {
+                team_rmsnorm(s->xq, in[0], l->attn_norm, E, m->eps);
+            } else {
+                team_rmsnorm(s->xq, in[0], l->q_norm, E, m->eps);
+                team_rmsnorm(s->xk, in[1], l->k_norm, E, m->eps);
+                team_rmsnorm(s->xv, in[2], l->v_norm, E, m->eps);
+            }
+            ik_sync();
+            PROF(IKP_MIX);
+            const float *xk = l->swa ? s->xq : s->xk, *xv = l->swa ? s->xq : s->xv;
+            /* ---- projections */
+            {
+                Job jb[8] = {
+                    { &l->wq, 0, s->xq, NULL, NULL, s->q }, { &l->wgate, 0, s->xq, NULL, NULL, s->gate },
+                    { &l->wk, 0, xk, NULL, NULL, s->kr }, { &l->wv, 0, xv, NULL, NULL, s->vr },
+                    { &l->wrel, 0, s->xq, NULL, NULL, s->rel }, { &l->wsink, 0, s->xq, NULL, NULL, s->sink },
+                    { &l->wkcp, 0, xk, NULL, NULL, s->kdyn }, { &l->wvcp, 0, xv, NULL, NULL, s->vdyn } };
+                run_jobs(jb, l->swa ? 6 : 8);
+            }
+            ik_sync();
+            PROF(IKP_PROJ);
+            /* ---- K/V conv + norms into the cache; Q and R clips. Tasks: KV kv-heads, then H q-heads */
+            {
+                const int slot = pos % s->cap[il];
+                ik_split(KV + H, &lo, &hi);
+                for (long tk = lo; tk < hi; tk++) {
+                    if (tk < KV) {
+                        const int c0 = (int)tk * D, c1 = c0 + D;
+                        float *kd = s->kc[il] + (size_t)slot * KVD, *vd = s->vc[il] + (size_t)slot * KVD;
+                        conv_ch(kd, s->kr, l->k_conv, hist, l->swa ? NULL : s->kdyn, D, NC, c0, c1);
+                        conv_ch(vd, s->vr, l->v_conv, hist + (size_t)KVD * (NC - 1), l->swa ? NULL : s->vdyn, D, NC, c0, c1);
+                        clip_vec(kd + c0, D, m->qk_clip);
+                        float ss = 0.0f;
+                        for (int i = c0; i < c1; i++) ss += vd[i] * vd[i];
+                        const float inv = 1.0f / sqrtf(ss / (float)D + m->eps);
+                        for (int i = c0; i < c1; i++) vd[i] *= inv;
+                    } else {
+                        const int h = (int)tk - KV;
+                        float *qh = s->q + (size_t)h * D, *rh = s->rel + (size_t)h * R;
+                        for (int i = 0; i < D; i++) qh[i] *= l->q_clip[(size_t)h * D + i];
+                        clip_vec(qh, D, m->qk_clip);
+                        for (int i = 0; i < R; i++) rh[i] *= l->rel_clip[(size_t)h * R + i];
+                        clip_vec(rh, R, m->rel_clip);
+                        if (!l->swa) {
+                            for (int i = 0; i < D; i++) qh[i] *= tau;
+                            for (int i = 0; i < R; i++) rh[i] *= tau;
+                        }
+                    }
+                }
+            }
+            ik_sync();
+            PROF(IKP_QKV);
+            /* ---- attention, one q head per task */
+            {
+                const int j0 = l->swa && pos + 1 > m->n_swa ? pos + 1 - m->n_swa : 0;
+                const float ksc = 1.0f / sqrtf((float)D);
+                float *sc = s->score + (size_t)ik_tid() * (s->ctx + 1);
+                ik_split(H, &lo, &hi);
+                for (long h = lo; h < hi; h++) {
+                    const float *qh = s->q + (size_t)h * D, *rh = s->rel + (size_t)h * R;
+                    const int kh = (int)h / g;
+                    float mx = 0.0f;   /* the zero sink logit */
+                    for (int j = j0; j <= pos; j++) {
+                        const int dist = pos - j;
+                        const float *kj = s->kc[il] + (size_t)(j % s->cap[il]) * KVD + (size_t)kh * D;
+                        float b = 0.0f;
+                        if (dist < l->ext) {
+                            const float *rb = l->rel_bias + (size_t)dist * R;
+                            for (int i = 0; i < R; i++) b += rh[i] * rb[i];
+                        }
+                        const float v = dotf(qh, kj, D) * ksc + (b - s->sink[h]);
+                        sc[j - j0] = v;
+                        mx = fmaxf(mx, v);
+                    }
+                    float sum = expf(-mx);
+                    for (int j = j0; j <= pos; j++) { sc[j - j0] = expf(sc[j - j0] - mx); sum += sc[j - j0]; }
+                    const float inv = 1.0f / sum;
+                    float *ah = s->att + (size_t)h * D;
+                    for (int i = 0; i < D; i++) ah[i] = 0.0f;
+                    for (int j = j0; j <= pos; j++) {
+                        const float *vj = s->vc[il] + (size_t)(j % s->cap[il]) * KVD + (size_t)kh * D;
+                        const float pj = sc[j - j0] * inv;
+                        for (int i = 0; i < D; i++) ah[i] += pj * vj[i];
+                    }
+                    for (int i = 0; i < D; i++) ah[i] *= sigm(s->gate[(size_t)h * D + i]);
+                }
+            }
+            ik_sync();
+            PROF(IKP_ATTN);
+            {
+                Job jb[1] = { { &l->wo, 0, s->att, NULL, NULL, s->o } };
+                run_jobs(jb, 1);
+            }
+            ik_sync();
+            /* post conv; a new block starts at every bs-th layer, else residual add */
+            {
+                const int newblk = il % m->bs == 0;
+                ik_split(E, &lo, &hi);
+                conv_ch(s->h, s->o, l->post_conv, hist + (size_t)2 * KVD * (NC - 1), NULL, 1, NC, (int)lo, (int)hi);
+                float *b = s->blk + (size_t)s->nb * E;
+                for (long i = lo; i < hi; i++) {
+                    if (newblk) { b[i] = s->cur[i]; s->cur[i] = s->h[i]; }
+                    else s->cur[i] += s->h[i];
+                }
+                ik_sync();
+                if (newblk) {
+                    team_rmsnorm(s->bnorm + (size_t)s->nb * E, b, NULL, E, 1e-6f);
+                    ik_sync();
+                    if (ik_tid() == 0) s->nb++;
+                    ik_sync();
+                }
+            }
+            PROF(IKP_OUT);
+            /* ---- MoE input: depth mix, norm */
+            team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
+            ik_sync();
+            team_mix(s, m, l->ffn_res_q, 1, s->in3);
+            ik_sync();
+            team_rmsnorm(s->h, s->in3, l->ffn_norm, E, m->eps);
+            ik_sync();
+            PROF(IKP_MIX);
+            /* ---- router: sigmoid scores, top-k on score + bias, normalized weights x scale */
+            {
+                Job jb[1] = { { &l->router, 0, s->h, NULL, NULL, s->rlog } };
+                run_jobs(jb, 1);
+                if (act_q8) {
+                    ik_split(E / IK_QK, &lo, &hi);
+                    for (long b = lo; b < hi; b++) ik_quant_x(s->xqq + b * IK_QK, s->xqd + b, s->h + b * IK_QK, IK_QK);
+                }
+            }
+            ik_sync();
+            {
+                int sel[IK_MAX_TOPK];
+                float best[IK_MAX_TOPK];
+                for (int k = 0; k < K; k++) { sel[k] = -1; best[k] = -INFINITY; }
+                for (int e = 0; e < m->NE; e++) {
+                    const float v = sigm(s->rlog[e]) + (l->probs_b ? l->probs_b[e] : 0.0f);
+                    if (v <= best[K - 1]) continue;
+                    int k = K - 1;
+                    while (k > 0 && v > best[k - 1]) { best[k] = best[k - 1]; sel[k] = sel[k - 1]; k--; }
+                    best[k] = v; sel[k] = e;
+                }
+                float wsum = 0.0f, w[IK_MAX_TOPK];
+                for (int k = 0; k < K; k++) { w[k] = sigm(s->rlog[sel[k]]); wsum += w[k]; }
+                wsum += 1e-20f;
+                if (ik_tid() == 0)
+                    for (int k = 0; k < K; k++) { s->sel[k] = sel[k]; s->wsel[k] = w[k] / wsum * m->wscale; }
+            }
+            ik_sync();
+            PROF(IKP_ROUTER);
+            /* ---- experts */
+            {
+                Job jb[IK_MAX_TOPK];
+                const int q8 = act_q8 && ik_have_q8(l->gate_up.type);
+                for (int k = 0; k < K; k++)
+                    jb[k] = (Job){ &l->gate_up, s->sel[k], s->h, q8 ? s->xqq : NULL, s->xqd, s->gu + (size_t)k * 2 * F };
+                run_jobs(jb, K);
+            }
+            ik_sync();
+            {
+                const int q8 = act_q8 && ik_have_q8(l->down.type);
+                ik_split((long)K * F, &lo, &hi);
+                for (long i = lo; i < hi; i++) {
+                    const long k = i / F, f = i % F;
+                    const float gt = s->gu[k * 2 * F + f];
+                    float up = s->gu[k * 2 * F + F + f];
+                    if (m->lbeta > 0) up = m->lbeta * tanhf(up / m->lbeta);
+                    s->act[i] = m->beta * tanhf(gt / m->beta) * sigm(gt) * up;
+                }
+                if (q8) {
+                    ik_sync();
+                    const int nbk = F / IK_QK;
+                    ik_split((long)K * nbk, &lo, &hi);
+                    for (long b = lo; b < hi; b++)
+                        ik_quant_x(s->actq + b * IK_QK, s->actd + b, s->act + b * IK_QK, IK_QK);
+                }
+            }
+            ik_sync();
+            PROF(IKP_EXP_UP);
+            {
+                Job jb[IK_MAX_TOPK];
+                const int q8 = act_q8 && ik_have_q8(l->down.type);
+                const int nbk = F / IK_QK;
+                for (int k = 0; k < K; k++)
+                    jb[k] = (Job){ &l->down, s->sel[k], s->act + (size_t)k * F, q8 ? s->actq + (size_t)k * F : NULL,
+                                   s->actd + (size_t)k * nbk, s->ye + (size_t)k * E };
+                run_jobs(jb, K);
+            }
+            ik_sync();
+            PROF(IKP_EXP_DOWN);
+            {
+                ik_split(E, &lo, &hi);
+                for (long i = lo; i < hi; i++) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K; k++) acc += s->wsel[k] * s->ye[(size_t)k * E + i];
+                    s->o[i] = acc;
+                }
+                conv_ch(s->h, s->o, l->ffn_conv, hist + (size_t)(2 * KVD + E) * (NC - 1), NULL, 1, NC, (int)lo, (int)hi);
+                for (long i = lo; i < hi; i++) s->cur[i] += s->h[i];
+            }
+            ik_sync();
+            PROF(IKP_FFN_OUT);
+        }
+        /* ---- output: depth mix, norm, lm_head, soft cap */
+        if (want_logits) {
+            team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
+            ik_sync();
+            team_mix(s, m, m->out_res_q, 1, s->in3);
+            ik_sync();
+            team_rmsnorm(s->h, s->in3, m->out_norm, E, m->eps);
+            ik_sync();
+            Job jb[1] = { { &m->out, 0, s->h, NULL, NULL, s->logits } };
+            run_jobs(jb, 1);
+            ik_sync();
+            if (m->cap > 0) {
+                ik_split(m->nv, &lo, &hi);
+                for (long i = lo; i < hi; i++) s->logits[i] = m->cap * tanhf(s->logits[i] / m->cap);
+            }
+            PROF(IKP_HEAD);
+        }
+    }
+    s->pos++;
+    (void)HD;
+    return want_logits ? s->logits : NULL;
+}
