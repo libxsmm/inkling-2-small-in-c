@@ -51,6 +51,10 @@ test: $(BIN)/test_gq $(BIN)/ink2 $(TINY) $(TINY2)
 	OMP_NUM_THREADS=1 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_t1 > /dev/null
 	OMP_NUM_THREADS=5 INK_GROUPS=2 INK_EXPERT_Q8=0 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_g2 > /dev/null
 	cmp $(BUILD)/tiny2_t1.all.f32 $(BUILD)/tiny2_g2.all.f32 && echo "E=1024: thread/group invariance bit-identical"
+	OMP_NUM_THREADS=1 INK_TRUNK_Q8=1 INK_EXPERT_Q8=1 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_q8t1 > /dev/null
+	OMP_NUM_THREADS=6 INK_GROUPS=3 INK_TRUNK_Q8=1 INK_EXPERT_Q8=1 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_q8g3 > /dev/null
+	cmp $(BUILD)/tiny2_q8t1.all.f32 $(BUILD)/tiny2_q8g3.all.f32 && echo "int8 trunk+experts: thread/group invariance bit-identical"
+	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny2_q8g3.all.f32 $(BUILD)/tiny2_ref.all.f32 --vocab 512 | tail -1
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny2_g2.all.f32 $(BUILD)/tiny2_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
 	$(PYTHON) tools/ink2_ref.py $(TINY) $(BUILD)/tiny_ref --ids $(IDS) > /dev/null
 	OMP_NUM_THREADS=1 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_t1 > /dev/null

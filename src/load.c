@@ -250,7 +250,7 @@ int ik_model_load(IkModel *m, const char *path)
         m->n_swa <= 0 || m->NC < 2 || m->NC > 16 || m->bs <= 0 || m->L / m->bs + 2 > IK_MAX_BLOCKS ||
         m->nv <= 0 || m->nvp < m->nv || m->eps <= 0 || m->qk_clip <= 0 || m->rel_clip <= 0 ||
         m->floor_ <= 0 || m->alpha < 0 || m->beta <= 0 || !pat || !pat->a || pat->na != m->L ||
-        m->E % 256 || m->F % 256 || m->NE > 1024) {
+        m->E % 256 || m->F % 256 || m->NE > 1024 || m->D > 256) {
         fprintf(stderr, "ink2: metadata does not describe a usable inkling2 model\n");
         return -1;
     }

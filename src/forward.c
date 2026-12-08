@@ -45,8 +45,9 @@ enum { GA_ATT, GA_O, GA_RLOG, GA_ACT, GA_Y };
 typedef struct {
     float *cur, *blk, *bnorm, *xq, *xk, *xv, *q, *gate, *kr, *vr, *rel, *sink, *kdyn, *vdyn;
     float *att, *o, *h, *rlog, *act, *ysum, *stA, *stB, *score, *hist;
-    int8_t *xqq, *actq;
-    float *xqd, *actd;
+    float *kvring;                       /* [L][NC][2 * KVD]: raw K, V inputs at position p in slot p % NC */
+    int8_t *xqq, *actq, *xq8;            /* xq8: [3][E] int8 projection inputs (INK_TRUNK_Q8) */
+    float *xqd, *actd, *dxq;             /* dxq: [3][E / 256] */
     float **kc, **vc;                    /* [L] -> [cap][(kv1 - kv0) * D]: this group's kv heads */
 } GBuf;
 
@@ -92,7 +93,8 @@ IkState *ik_state_new(const IkModel *m, int ctx)
                           m->H + 2 * (size_t)m->NC * m->KV + m->NE + 2 * (size_t)m->K * m->F +
                           (size_t)(1 + 3 * (IK_MAX_BLOCKS + 1)) * nch + 3 * (size_t)nch +
                           (size_t)ik_g.nth[g] * (ctx + 1) + (size_t)L * s->chist * (m->NC - 1) + (size_t)m->K * m->F / CH + nch;
-        Arena a = { NULL, 0, fl * 4 + kvb + (size_t)E + (size_t)m->K * m->F + (size_t)64 * 64 + 2 * (size_t)L * sizeof(float *) };
+        Arena a = { NULL, 0, fl * 4 + kvb + (size_t)E + (size_t)m->K * m->F + (size_t)64 * 64 + 2 * (size_t)L * sizeof(float *) +
+                             (size_t)L * m->NC * 2 * KVD * 4 + 3 * (size_t)E + 3 * (size_t)nch * 4 + 4096 };
         a.p = (char *)ik_alloc_node(a.cap, ik_g.node[g]);
         memset(a.p, 0, a.cap);
 #define FA(n) ((float *)bump(&a, sizeof(float) * (size_t)(n)))
@@ -108,6 +110,9 @@ IkState *ik_state_new(const IkModel *m, int ctx)
         b->xqd = FA(nch); b->actd = FA((size_t)m->K * m->F / CH);
         b->xqq = (int8_t *)bump(&a, (size_t)E);
         b->actq = (int8_t *)bump(&a, (size_t)m->K * m->F);
+        b->xq8 = (int8_t *)bump(&a, 3 * (size_t)E);
+        b->dxq = FA(3 * (size_t)nch);
+        b->kvring = FA((size_t)L * m->NC * 2 * KVD);
         b->kc = (float **)bump(&a, (size_t)L * sizeof(float *));
         b->vc = (float **)bump(&a, (size_t)L * sizeof(float *));
         for (int il = 0; il < L; il++) {
@@ -216,7 +221,7 @@ static float mix_chunk(GBuf *b, int E, int nch, int c, const float *q, int nq, i
  * byte lies in its share of the slices' bytes; outputs land at y[lo + local row], times sc. */
 typedef struct { const IkMat *w; int e; const float *x; const int8_t *xq; const float *xd; float *y; float sc; } Job;
 
-static int act_q8 = -1;
+static int act_q8 = -1, trunk_q8;
 
 static void run_jobs(const Job *j, int n, const Me *me)
 {
@@ -308,6 +313,30 @@ static inline void clip_vec(float *x, int n, float t)
     for (int i = 0; i < n; i++) x[i] = x[i] * inv * t;
 }
 
+/* conv_ch's arithmetic for channels [c0, c1) of one position, the inputs of earlier
+ * positions read from a ring (slot p % NC, stride floats apart) instead of a shifted history;
+ * y and x are indexed from c0 */
+static void conv_ring(float *y, const float *x, const float *w, const float *ring, size_t stride, int pos,
+                      const float *dyn, int cph, int NC, int c0, int c1)
+{
+    const float sc = 1.0f / sqrtf((float)((dyn ? 2 : 1) * NC + 1));
+    float win[16];
+    for (int c = c0; c < c1; c++) {
+        for (int k = 0; k < NC - 1; k++) {
+            const int p = pos - (NC - 1) + k;
+            win[k] = p < 0 ? 0.0f : ring[(size_t)(p % NC) * stride + c];
+        }
+        win[NC - 1] = x[c - c0];
+        float acc = 0.0f;
+        for (int k = 0; k < NC; k++) acc += win[k] * w[(size_t)c * NC + k];
+        if (dyn) {
+            const float *d = dyn + (size_t)(c / cph) * NC;
+            for (int lag = 0; lag < NC; lag++) acc += win[NC - 1 - lag] * d[lag];
+        }
+        y[c - c0] = (x[c - c0] + acc) * sc;
+    }
+}
+
 /* INK_PROF: every thread accumulates, per phase, its work (since its last release) and its
  * wait in the group barrier or gather that ends the phase; TICK charges work only. */
 #define TICK(ph) do { if (ik_prof_on) { const double t_ = ik_now(); ik_prof_work[tid][ph] += t_ - tp_; tp_ = t_; } } while (0)
@@ -327,6 +356,7 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
         const char *e = getenv("INK_EXPERT_Q8");
         act_q8 = e && atoi(e) > 0 && ik_have_q8(m->layer[0].gate_up.type);
         sync_off = getenv("INK_SYNC_OFF") && atoi(getenv("INK_SYNC_OFF")) > 0;
+        trunk_q8 = getenv("INK_TRUNK_Q8") && atoi(getenv("INK_TRUNK_Q8")) > 0;
     }
     const float tau = 1.0f + m->alpha * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / m->floor_)));
     /* slices of the row-split matrices, by group */
@@ -376,67 +406,74 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
                 const float *wn[3] = { P(l->swa ? l->attn_norm : l->q_norm), P(l->k_norm), P(l->v_norm) };
                 float *xo[3] = { b->xq, b->xk, b->xv };
                 for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me)) inv_c = mix_chunk(b, E, nch, c, P(l->attn_res_q), l->n_attn_q, nb, nout, wn, xo);
+                    if (own(c, nch, &me)) {
+                        inv_c = mix_chunk(b, E, nch, c, P(l->attn_res_q), l->n_attn_q, nb, nout, wn, xo);
+                        if (trunk_q8)
+                            for (int j = 0; j < nout; j++)
+                                ik_quant_x(b->xq8 + (size_t)j * E + c * CH, b->dxq + (size_t)j * nch + c, xo[j] + c * CH, CH);
+                    }
             }
             SYNC(IKP_MIX);
             float inv[3];
             for (int j = 0; j < nout; j++) inv[j] = 1.0f / sqrtf(red(b->stB, j, nch) / (float)E + m->eps);
+            const int jk = l->swa ? 0 : 1, jv = l->swa ? 0 : 2;
             const float *xk = l->swa ? b->xq : b->xk, *xv = l->swa ? b->xq : b->xv;
-            const float ik_ = l->swa ? inv[0] : inv[1], iv_ = l->swa ? inv[0] : inv[2];
+            const float ik_ = inv[jk], iv_ = inv[jv];
             /* ---- projections of this group's heads */
             {
+#define XQ(w, j) (trunk_q8 && ik_have_q8((w).type) ? b->xq8 + (size_t)(j) * E : NULL)
+                const float *dq = b->dxq;
                 Job jb[8] = {
-                    { &l->wq, 0, b->xq, NULL, NULL, b->q, inv[0] }, { &l->wgate, 0, b->xq, NULL, NULL, b->gate, inv[0] },
-                    { &l->wk, 0, xk, NULL, NULL, b->kr, ik_ }, { &l->wv, 0, xv, NULL, NULL, b->vr, iv_ },
-                    { &l->wrel, 0, b->xq, NULL, NULL, b->rel, inv[0] }, { &l->wsink, 0, b->xq, NULL, NULL, b->sink, inv[0] },
-                    { &l->wkcp, 0, xk, NULL, NULL, b->kdyn, ik_ }, { &l->wvcp, 0, xv, NULL, NULL, b->vdyn, iv_ } };
+                    { &l->wq, 0, b->xq, XQ(l->wq, 0), dq, b->q, inv[0] }, { &l->wgate, 0, b->xq, XQ(l->wgate, 0), dq, b->gate, inv[0] },
+                    { &l->wk, 0, xk, XQ(l->wk, jk), dq + jk * nch, b->kr, ik_ }, { &l->wv, 0, xv, XQ(l->wv, jv), dq + jv * nch, b->vr, iv_ },
+                    { &l->wrel, 0, b->xq, XQ(l->wrel, 0), dq, b->rel, inv[0] }, { &l->wsink, 0, b->xq, XQ(l->wsink, 0), dq, b->sink, inv[0] },
+                    { &l->wkcp, 0, xk, XQ(l->wkcp, jk), dq + jk * nch, b->kdyn, ik_ }, { &l->wvcp, 0, xv, XQ(l->wvcp, jv), dq + jv * nch, b->vdyn, iv_ } };
+#undef XQ
                 run_jobs(jb, l->swa ? 6 : 8, &me);
             }
             SYNC(IKP_PROJ);
-            /* ---- K/V conv + norms into this group's cache; Q and R clips. Tasks: kv heads, then q heads */
-            {
-                const int slot = pos % s->cap[il], nkv = m->kv1[g] - kv0, nq = m->h1[g] - m->h0[g];
-                for (int tk = me.r; tk < nkv + nq; tk += me.n) {
-                    if (tk < nkv) {
-                        const int kh = kv0 + tk, c0 = kh * D, c1 = c0 + D;
-                        float *kd = b->kc[il] + (size_t)slot * nkvd - (size_t)kv0 * D;
-                        float *vd = b->vc[il] + (size_t)slot * nkvd - (size_t)kv0 * D;
-                        conv_ch(kd, b->kr, P(l->k_conv), hist, l->swa ? NULL : b->kdyn, D, NC, c0, c1);
-                        conv_ch(vd, b->vr, P(l->v_conv), hist + (size_t)KVD * (NC - 1), l->swa ? NULL : b->vdyn, D, NC, c0, c1);
-                        clip_vec(kd + c0, D, m->qk_clip);
-                        float ss = 0.0f;
-                        for (int i = c0; i < c1; i++) ss += vd[i] * vd[i];
-                        const float iv = 1.0f / sqrtf(ss / (float)D + m->eps);
-                        for (int i = c0; i < c1; i++) vd[i] *= iv;
-                    } else {
-                        const int h = m->h0[g] + tk - nkv;
-                        float *qh = b->q + (size_t)h * D, *rh = b->rel + (size_t)h * R;
-                        const float *qc = P(l->q_clip), *rc = P(l->rel_clip);
-                        for (int i = 0; i < D; i++) qh[i] *= qc[(size_t)h * D + i];
-                        clip_vec(qh, D, m->qk_clip);
-                        for (int i = 0; i < R; i++) rh[i] *= rc[(size_t)h * R + i];
-                        clip_vec(rh, R, m->rel_clip);
-                        if (!l->swa) {
-                            for (int i = 0; i < D; i++) qh[i] *= tau;
-                            for (int i = 0; i < R; i++) rh[i] *= tau;
-                        }
-                    }
-                }
-            }
-            SYNC(IKP_QKV);
-            /* ---- attention of this group's q heads */
+            /* ---- attention of this group's q heads. Each head's thread forms its kv head's
+             * K/V at pos itself (conv over the position ring, clip / norm); the group's first
+             * head of that kv head stores them in the cache and the raw inputs in the ring.
+             * Readers touch only earlier slots, so no barrier is needed between. */
             {
                 const int j0 = l->swa && pos + 1 > m->n_swa ? pos + 1 - m->n_swa : 0;
                 const float ksc = 1.0f / sqrtf((float)D);
-                const float *rbias = P(l->rel_bias);
+                const float *rbias = P(l->rel_bias), *qc = P(l->q_clip), *rc = P(l->rel_clip);
+                float *ring = b->kvring + (size_t)il * NC * 2 * KVD;
                 float *sc = b->score + (size_t)me.r * (s->ctx + 1);
+                const int slot = pos % s->cap[il];
                 for (int h = m->h0[g] + me.r; h < m->h1[g]; h += me.n) {
-                    const float *qh = b->q + (size_t)h * D, *rh = b->rel + (size_t)h * R;
-                    const int kl = h / gq - kv0;
+                    float *qh = b->q + (size_t)h * D, *rh = b->rel + (size_t)h * R;
+                    for (int i = 0; i < D; i++) qh[i] *= qc[(size_t)h * D + i];
+                    clip_vec(qh, D, m->qk_clip);
+                    for (int i = 0; i < R; i++) rh[i] *= rc[(size_t)h * R + i];
+                    clip_vec(rh, R, m->rel_clip);
+                    if (!l->swa) {
+                        for (int i = 0; i < D; i++) qh[i] *= tau;
+                        for (int i = 0; i < R; i++) rh[i] *= tau;
+                    }
+                    const int kh = h / gq, kl = kh - kv0, c0 = kh * D;
+                    float kcur[256], vcur[256];
+                    conv_ring(kcur, b->kr + c0, P(l->k_conv), ring, 2 * (size_t)KVD, pos, l->swa ? NULL : b->kdyn, D, NC, c0, c0 + D);
+                    conv_ring(vcur, b->vr + c0, P(l->v_conv), ring + KVD, 2 * (size_t)KVD, pos, l->swa ? NULL : b->vdyn, D, NC, c0, c0 + D);
+                    clip_vec(kcur, D, m->qk_clip);
+                    {
+                        float ss = 0.0f;
+                        for (int i = 0; i < D; i++) ss += vcur[i] * vcur[i];
+                        const float iv = 1.0f / sqrtf(ss / (float)D + m->eps);
+                        for (int i = 0; i < D; i++) vcur[i] *= iv;
+                    }
+                    if (h == (kh * gq > m->h0[g] ? kh * gq : m->h0[g])) {
+                        memcpy(b->kc[il] + (size_t)slot * nkvd + (size_t)kl * D, kcur, sizeof(float) * D);
+                        memcpy(b->vc[il] + (size_t)slot * nkvd + (size_t)kl * D, vcur, sizeof(float) * D);
+                        memcpy(ring + (size_t)(pos % NC) * 2 * KVD + c0, b->kr + c0, sizeof(float) * D);
+                        memcpy(ring + (size_t)(pos % NC) * 2 * KVD + KVD + c0, b->vr + c0, sizeof(float) * D);
+                    }
                     float mx = 0.0f;   /* the zero sink logit */
                     for (int j = j0; j <= pos; j++) {
                         const int dist = pos - j;
-                        const float *kj = b->kc[il] + (size_t)(j % s->cap[il]) * nkvd + (size_t)kl * D;
+                        const float *kj = j == pos ? kcur : b->kc[il] + (size_t)(j % s->cap[il]) * nkvd + (size_t)kl * D;
                         float bb = 0.0f;
                         if (dist < l->ext) {
                             const float *rb = rbias + (size_t)dist * R;
@@ -452,7 +489,7 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
                     float *ah = b->att + (size_t)h * D;
                     for (int i = 0; i < D; i++) ah[i] = 0.0f;
                     for (int j = j0; j <= pos; j++) {
-                        const float *vj = b->vc[il] + (size_t)(j % s->cap[il]) * nkvd + (size_t)kl * D;
+                        const float *vj = j == pos ? vcur : b->vc[il] + (size_t)(j % s->cap[il]) * nkvd + (size_t)kl * D;
                         const float pj = sc[j - j0] * iv;
                         for (int i = 0; i < D; i++) ah[i] += pj * vj[i];
                     }
@@ -597,10 +634,13 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
             const float *wn[1] = { P(m->out_norm) };
             float *xo[1] = { b->h };
             for (int c = 0; c < nch; c++)
-                if (own(c, nch, &me)) mix_chunk(b, E, nch, c, P(m->out_res_q), 1, nb, 1, wn, xo);
+                if (own(c, nch, &me)) {
+                    mix_chunk(b, E, nch, c, P(m->out_res_q), 1, nb, 1, wn, xo);
+                    if (trunk_q8) ik_quant_x(b->xq8 + c * CH, b->dxq + c, b->h + c * CH, CH);
+                }
             SYNC(IKP_HEAD);
             const float inv_o = 1.0f / sqrtf(red(b->stB, 0, nch) / (float)E + m->eps);
-            Job jb[1] = { { &m->out, 0, b->h, NULL, NULL, s->logits, inv_o } };
+            Job jb[1] = { { &m->out, 0, b->h, trunk_q8 && ik_have_q8(m->out.type) ? b->xq8 : NULL, b->dxq, s->logits, inv_o } };
             run_jobs(jb, 1, &me);
             SYNC(IKP_HEAD);
             if (m->cap > 0) {
