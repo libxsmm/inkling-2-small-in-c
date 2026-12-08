@@ -27,3 +27,19 @@ void ik_team_barrier(void)
             __builtin_ia32_pause();
     }
 }
+
+/* the same dissemination barrier among the n threads of one group (ranks 0..n-1) */
+#define GBAR_MAXG 16
+static BarLine gbar_flag[GBAR_MAXG][BAR_MAXT][BAR_ROUNDS];
+static BarLine gbar_epoch[GBAR_MAXG][BAR_MAXT];
+
+void ik_group_barrier(int g, int me, int n)
+{
+    if (n <= 1) return;
+    const unsigned e = ++gbar_epoch[g][me].v;
+    for (int r = 0, d = 1; d < n; r++, d <<= 1) {
+        __atomic_store_n(&gbar_flag[g][(me + d) % n][r].v, e, __ATOMIC_RELEASE);
+        while ((int)(__atomic_load_n(&gbar_flag[g][me][r].v, __ATOMIC_ACQUIRE) - e) < 0)
+            __builtin_ia32_pause();
+    }
+}

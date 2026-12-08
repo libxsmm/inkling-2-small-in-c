@@ -79,7 +79,8 @@ int main(int argc, char **argv)
         write_f32(p, lg, (size_t)m.nv);
     }
     printf("prompt %d tokens in %.3f s (%.1f ms/tok)\n", np, t3 - t2, 1e3 * (t3 - t2) / np);
-    for (int k = 0; k < IKP_N; k++) ik_prof_s[k] = 0;
+    memset(ik_prof_work, 0, sizeof ik_prof_work);
+    memset(ik_prof_wait, 0, sizeof ik_prof_wait);
     printf("greedy:");
     fflush(stdout);
     double td = 0;
@@ -103,11 +104,23 @@ int main(int argc, char **argv)
         const double ms = 1e3 * td / (gen - 1);
         printf("decode %d tokens: %.2f ms/tok (%.2f tok/s)\n", gen - 1, ms, 1e3 / ms);
         if (ik_prof_on) {
-            double tot = 0;
-            for (int k = 0; k < IKP_N; k++) tot += ik_prof_s[k];
-            printf("profile (ms/tok):\n");
-            for (int k = 0; k < IKP_N; k++)
-                printf("  %-20s %8.3f  %5.1f%%\n", ik_prof_name[k], 1e3 * ik_prof_s[k] / (gen - 1), 100 * ik_prof_s[k] / tot);
+            const int nt = omp_get_max_threads(), n = gen - 1;
+            double tw = 0;
+            printf("profile (ms/tok): phase, wall = work+wait of thread 0, slowest thread's work (tid/group), mean work, mean wait\n");
+            for (int k = 0; k < IKP_N; k++) {
+                double mx = 0, sw = 0, sx = 0;
+                int at = 0;
+                for (int t = 0; t < nt; t++) {
+                    if (ik_prof_work[t][k] > mx) { mx = ik_prof_work[t][k]; at = t; }
+                    sw += ik_prof_work[t][k];
+                    sx += ik_prof_wait[t][k];
+                }
+                const double wall = ik_prof_work[0][k] + ik_prof_wait[0][k];
+                tw += wall;
+                printf("  %-18s wall %7.3f  max-work %7.3f (t%3d g%d)  mean-work %7.3f  mean-wait %7.3f\n", ik_prof_name[k],
+                       1e3 * wall / n, 1e3 * mx / n, at, ik_g.grp[at], 1e3 * sw / nt / n, 1e3 * sx / nt / n);
+            }
+            printf("  %-18s wall %7.3f\n", "total", 1e3 * tw / n);
         }
     }
     ik_state_free(s);

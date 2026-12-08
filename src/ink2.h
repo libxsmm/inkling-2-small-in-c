@@ -13,15 +13,18 @@
 #define IK_MAXG       16
 
 /* A weight matrix in its ggml layout: nexp experts x out rows x `in` weights of `type`.
- * Rows are sliced over the thread groups (one per NUMA node): group g holds rows
- * [r0[g], r0[g+1]) of every expert at gp[g], on its own node; expert e's slice starts at
- * gp[g] + e * (r0[g+1] - r0[g]) * rb. */
+ * Group g (one per NUMA node) holds rows [lo[g], hi[g]) of every expert at gp[g], on its own
+ * node (ranges may overlap: kv heads shared by two groups' q heads). With pair = F (expert
+ * gate_up, rows [0,F) gate, [F,2F) up), group g holds f in [lo, hi) as interleaved pairs
+ * (gate f, up f), so one thread computes both rows of a pair. */
 typedef struct {
-    int type, in, out, nexp, ng;
+    int type, in, out, nexp, ng, pair;
     size_t rb;                       /* bytes per row */
-    int r0[IK_MAXG + 1];
+    int lo[IK_MAXG], hi[IK_MAXG];
     unsigned char *gp[IK_MAXG];
 } IkMat;
+
+static inline int ik_mat_rows(const IkMat *w, int g) { return (w->hi[g] - w->lo[g]) * (w->pair ? 2 : 1); }
 
 /* thread groups: INK_GROUPS=0 (default) one per NUMA node of the bound threads, 1 = flat */
 typedef struct {
@@ -51,9 +54,16 @@ typedef struct {
     IkMat embd, out;
     float *embd_norm, *out_norm, *out_res_q;
     IkLayer *layer;
+    int h0[IK_MAXG], h1[IK_MAXG], kv0[IK_MAXG], kv1[IK_MAXG];   /* q heads / kv heads per group */
+    ptrdiff_t sp_off[IK_MAXG];       /* small fp32 tensors: group g's node-local copy */
     size_t bytes;                    /* resident weight bytes */
     IkGguf g;
 } IkModel;
+
+/* group g's node-local copy of a small fp32 tensor */
+#define IK_P(m, g, p) ((p) ? (const float *)((const char *)(p) + (m)->sp_off[g]) : (const float *)0)
+
+void *ik_alloc_node(size_t n, int node);   /* 2 MB aligned, huge pages, NOT zeroed; node < 0: anywhere */
 
 int  ik_model_load(IkModel *m, const char *path);
 void ik_model_free(IkModel *m);
@@ -66,11 +76,13 @@ int      ik_state_pos(const IkState *s);
 /* One token at the next position. Returns the logits [nv] when want_logits, else NULL. */
 const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits);
 
-/* INK_PROF=1: per-phase seconds, accumulated by thread 0 */
-enum { IKP_EMBED, IKP_MIX, IKP_PROJ, IKP_QKV, IKP_ATTN, IKP_OUT, IKP_ROUTER, IKP_EXP_UP,
-       IKP_EXP_DOWN, IKP_FFN_OUT, IKP_HEAD, IKP_N };
+/* INK_PROF=1: per thread and phase, work and barrier-wait seconds */
+enum { IKP_EMBED, IKP_MIX, IKP_PROJ, IKP_QKV, IKP_ATTN, IKP_WO, IKP_OUT, IKP_FMIX, IKP_ROUTER, IKP_TOPK,
+       IKP_EXP_UP, IKP_ACT, IKP_EXP_DOWN, IKP_FFN_OUT, IKP_HEAD, IKP_N };
+#define IK_PROF_MAXT 1024
+#define IK_PROF_PAD  16
 extern int ik_prof_on;
-extern double ik_prof_s[IKP_N];
+extern double ik_prof_work[IK_PROF_MAXT][IK_PROF_PAD], ik_prof_wait[IK_PROF_MAXT][IK_PROF_PAD];
 extern const char *const ik_prof_name[IKP_N];
 
 #endif /* INK2_H */

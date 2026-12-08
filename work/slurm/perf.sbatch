@@ -24,7 +24,7 @@ run() {   # label threads env...
     echo "== $lab ($nt threads) $*"
     env OMP_NUM_THREADS=$nt OMP_PROC_BIND=close OMP_PLACES=cores INK_PROF=1 "$@" \
         bin-gnr/ink2 "$MODEL" --ids "$IDS" --gen $GEN --logits "$OUT/$lab" > "$OUT/$lab.txt" 2>&1
-    grep -E "groups|load|greedy|decode|^  " "$OUT/$lab.txt"
+    grep -E "groups|tensors|load|greedy|decode|^  |^profile" "$OUT/$lab.txt"
     python3 tools/cmp_logits.py "$REF.f32" "$OUT/$lab.f32" | head -1
 }
 for cfg in ${CONFIGS:-node_q8 node_exact socket_q8 node_flat_q8}; do
@@ -33,6 +33,7 @@ for cfg in ${CONFIGS:-node_q8 node_exact socket_q8 node_flat_q8}; do
         cold_q8)      run $cfg 256 INK_EXPERT_Q8=1 INK_DROP_CACHE=1 ;;
         node_exact)   run $cfg 256 ;;
         socket_q8)    run $cfg 128 INK_EXPERT_Q8=1 ;;
+        node_topk1)   run $cfg 256 INK_EXPERT_Q8=1 INK_TOPK1=1 ;;
         node_flat_q8) run $cfg 256 INK_EXPERT_Q8=1 INK_GROUPS=1 ;;
         snc_q8)       run $cfg 42 INK_EXPERT_Q8=1 ;;
     esac

@@ -15,7 +15,7 @@ CFLAGS  ?= -O3 $(ARCH) -fopenmp -ffp-contract=off -std=gnu11 -Wall -Wextra -Wno-
 CPPFLAGS += -Isrc -Ithird_party
 LDLIBS  += -fopenmp -lnuma -lm
 
-SRC  := src/gq.c src/gguf.c src/team.c src/model.c
+SRC  := src/gq.c src/gguf.c src/team.c src/load.c src/forward.c
 OBJ  := $(SRC:src/%.c=$(BUILD)/%.o)
 
 all: $(BIN)/ink2

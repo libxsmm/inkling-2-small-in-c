@@ -9,6 +9,8 @@
 #include <time.h>
 
 void ik_team_barrier(void);
+/* barrier among the n threads of group g; me = rank in the group */
+void ik_group_barrier(int g, int me, int n);
 
 static inline int  ik_tid(void)  { return omp_get_thread_num(); }
 static inline int  ik_nth(void)  { return omp_get_num_threads(); }
