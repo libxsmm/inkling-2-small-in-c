@@ -269,8 +269,7 @@ struct IkState {
     float *score;                        /* [nth][ctx] attention scratch */
     int8_t *xqq, *actq;
     float *xqd, *actd;
-    int nb, sel[IK_MAX_TOPK];
-    float wsel[IK_MAX_TOPK];
+    float *stA, *stB;                    /* chunk partials: depth-mix statistics, input |x|^2 */
 };
 
 int ik_state_pos(const IkState *s) { return s->pos; }
@@ -308,6 +307,8 @@ IkState *ik_state_new(const IkModel *m, int ctx)
     s->score = fz((size_t)omp_get_max_threads() * (ctx + 1));
     s->xqq = (int8_t *)malloc((size_t)E); s->xqd = fz(E / IK_QK + 1);
     s->actq = (int8_t *)malloc((size_t)m->K * m->F); s->actd = fz((size_t)m->K * (m->F / IK_QK + 1));
+    s->stA = fz((size_t)(1 + 3 * (IK_MAX_BLOCKS + 1)) * (E / 256 + 1));
+    s->stB = fz((size_t)3 * (E / 256 + 1));
     return s;
 }
 
@@ -338,53 +339,75 @@ static float dotf(const float *a, const float *b, int n)
     return acc;
 }
 
-static inline float rms_inv(const float *x, int n, float eps)
-{
-    return 1.0f / sqrtf(dotf(x, x, n) / (float)n + eps);
-}
-
-/* every thread computes the full statistic; each writes its slice. No barrier. */
-static void team_rmsnorm(float *dst, const float *src, const float *w, int n, float eps)
-{
-    const float inv = rms_inv(src, n, eps);
-    long lo, hi;
-    ik_split(n, &lo, &hi);
-    if (w) for (long i = lo; i < hi; i++) dst[i] = src[i] * inv * w[i];
-    else   for (long i = lo; i < hi; i++) dst[i] = src[i] * inv;
-}
-
 static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-/* depth attention: out[j] = sum_s softmax_s(q_j . S_s / sqrt(E)) S_s, S = [bnorm[0..nb), curn].
- * Every thread computes the scores; each writes its slice. Needs curn/bnorm complete. */
-static void team_mix(IkState *s, const IkModel *m, const float *q, int nq, float *out)
+/* Elementwise work runs on CH-element chunks, chunk c owned by one thread. Every reduction
+ * is a sum of per-chunk partials (fixed chunk size) added in chunk order by each thread
+ * that needs it, so results do not depend on thread or group counts, no thread re-reads a
+ * whole shared vector, and norms fold into the consumer (GEMV outputs scaled by 1/rms). */
+#define CH 256
+
+static inline int own(int c, int nch) { return (int)((long)c * ik_nth() / nch) == ik_tid(); }
+
+static inline float red(const float *st, int s, int nch)
 {
-    const int E = m->E, ns = s->nb + 1;
+    float a = 0.0f;
+    for (int c = 0; c < nch; c++) a += st[(size_t)s * nch + c];
+    return a;
+}
+
+/* partials of what the next depth mix needs: |cur|^2, q_j.bnorm_t and q_j.cur */
+static void stats_chunk(IkState *s, int E, int nch, int c, const float *q, int nq, int nb)
+{
+    const int i0 = c * CH;
+    s->stA[c] = dotf(s->cur + i0, s->cur + i0, CH);
+    for (int j = 0; j < nq; j++) {
+        for (int t = 0; t < nb; t++)
+            s->stA[(size_t)(1 + j * (nb + 1) + t) * nch + c] = dotf(q + (size_t)j * E + i0, s->bnorm + (size_t)t * E + i0, CH);
+        s->stA[(size_t)(1 + j * (nb + 1) + nb) * nch + c] = dotf(q + (size_t)j * E + i0, s->cur + i0, CH);
+    }
+}
+
+/* Chunk c of the depth mix: in_j = sum_t softmax(q_j . S_t / sqrt(E)) S_t over S = [bnorm, cur/rms]
+ * (in_j = cur without queries); writes xo[j] = in_j * wn[j] and the partial |in_j|^2 to
+ * stB[j]. Returns 1/rms(cur), which a new block's normalized copy needs. */
+static float mix_chunk(IkState *s, int E, int nch, int c, const float *q, int nq, int nb, int nout,
+                       const float *const *wn, float *const *xo)
+{
+    const float inv_c = 1.0f / sqrtf(red(s->stA, 0, nch) / (float)E + 1e-6f);
     float p[3][IK_MAX_BLOCKS + 1];
     const float sc = 1.0f / sqrtf((float)E);
     for (int j = 0; j < nq; j++) {
         float mx = -INFINITY, sum = 0.0f;
-        for (int t = 0; t < ns; t++) {
-            const float *S = t < s->nb ? s->bnorm + (size_t)t * E : s->curn;
-            p[j][t] = dotf(q + (size_t)j * E, S, E) * sc;
+        for (int t = 0; t <= nb; t++) {
+            float v = red(s->stA, 1 + j * (nb + 1) + t, nch);
+            if (t == nb) v *= inv_c;
+            p[j][t] = v * sc;
             mx = fmaxf(mx, p[j][t]);
         }
-        for (int t = 0; t < ns; t++) { p[j][t] = expf(p[j][t] - mx); sum += p[j][t]; }
-        for (int t = 0; t < ns; t++) p[j][t] /= sum;
+        for (int t = 0; t <= nb; t++) { p[j][t] = expf(p[j][t] - mx); sum += p[j][t]; }
+        for (int t = 0; t <= nb; t++) p[j][t] /= sum;
     }
-    long lo, hi;
-    ik_split(E, &lo, &hi);
-    for (int j = 0; j < nq; j++)
-        for (long i = lo; i < hi; i++) {
+    const int i0 = c * CH;
+    float in[CH];
+    for (int j = 0; j < nout; j++) {
+        const int jj = nq ? (nq == 1 ? 0 : j) : -1;
+        for (int i = 0; i < CH; i++) {
+            if (jj < 0) { in[i] = s->cur[i0 + i]; continue; }
             float acc = 0.0f;
-            for (int t = 0; t < ns; t++) acc += p[j][t] * (t < s->nb ? s->bnorm[(size_t)t * E + i] : s->curn[i]);
-            out[(size_t)j * E + i] = acc;
+            for (int t = 0; t < nb; t++) acc += p[jj][t] * s->bnorm[(size_t)t * E + i0 + i];
+            in[i] = acc + p[jj][nb] * (s->cur[i0 + i] * inv_c);
         }
+        for (int i = 0; i < CH; i++) xo[j][i0 + i] = in[i] * wn[j][i0 + i];
+        s->stB[(size_t)j * nch + c] = dotf(in, in, CH);
+    }
+    return inv_c;
 }
 
 /* GEMV jobs. Thread t of group g computes rows of group g's slice of every job matrix (its
- * own NUMA node's memory), the group's threads splitting the slices' bytes evenly. */
-typedef struct { const IkMat *w; int e; const float *x; const int8_t *xq; const float *xd; float *y; } Job;
+ * own NUMA node's memory), the group's threads splitting the slices' bytes evenly. Outputs
+ * are multiplied by sc (the input's 1/rms) when sc != 1. */
+typedef struct { const IkMat *w; int e; const float *x; const int8_t *xq; const float *xd; float *y; float sc; } Job;
 
 static int act_q8 = -1;
 
@@ -411,6 +434,7 @@ static void run_jobs(const Job *j, int n)
             if (r0 < r1) {
                 if (j[i].xq) ik_rows_q8(w->type, y, j[i].xq, j[i].xd, W, w->in, (int)r0, (int)r1);
                 else ik_rows(w->type, y, j[i].x, W, w->in, (int)r0, (int)r1);
+                if (j[i].sc != 1.0f) for (long r = r0; r < r1; r++) y[r] *= j[i].sc;
             }
         }
         base += sz;
@@ -452,55 +476,60 @@ static inline void clip_vec(float *x, int n, float t)
 const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits)
 {
     const int E = m->E, H = m->H, KV = m->KV, D = m->D, R = m->R, NC = m->NC, F = m->F, K = m->K;
-    const int KVD = KV * D, HD = H * D, pos = s->pos, g = H / KV;
-    if (pos >= s->ctx || token < 0 || token >= m->nvp) return NULL;
+    const int KVD = KV * D, pos = s->pos, g = H / KV, nch = E / CH, ach = K * F / CH;
+    if (pos >= s->ctx || token < 0 || token >= m->nvp || E % CH || F % CH) return NULL;
     if (act_q8 < 0) {
         const char *e = getenv("INK_EXPERT_Q8");
         act_q8 = e && atoi(e) > 0 && ik_have_q8(m->layer[0].gate_up.type);
     }
     const float tau = 1.0f + m->alpha * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / m->floor_)));
-    s->nb = 0;
 
 #pragma omp parallel
     {
         double tp_ = ik_prof_on ? ik_now() : 0;
         long lo, hi;
-        /* embedding: row lookup, then RMS norm */
-        if (ik_tid() == 0) ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)token * m->embd.rb, s->o, E);
+        int nb = 0;
+        float inv_c = 1.0f;
+        /* embedding: own chunks of the row, |x|^2 partials; then the norm and layer 0's stats */
+        for (int c = 0; c < nch; c++)
+            if (own(c, nch)) {
+                ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)token * m->embd.rb + (size_t)c * (m->embd.rb / nch), s->o + c * CH, CH);
+                s->stB[c] = dotf(s->o + c * CH, s->o + c * CH, CH);
+            }
         ik_sync();
-        team_rmsnorm(s->cur, s->o, m->embd_norm, E, m->eps);
+        for (int c = 0; c < nch; c++)
+            if (own(c, nch)) {
+                const float inv = 1.0f / sqrtf(red(s->stB, 0, nch) / (float)E + m->eps);
+                for (int i = c * CH; i < (c + 1) * CH; i++) s->cur[i] = s->o[i] * inv * m->embd_norm[i];
+                stats_chunk(s, E, nch, c, m->layer[0].attn_res_q, m->layer[0].n_attn_q, 0);
+            }
         ik_sync();
         PROF(IKP_EMBED);
 
         for (int il = 0; il < m->L; il++) {
             const IkLayer *l = &m->layer[il];
             float *hist = s->hist + (size_t)il * s->chist * (NC - 1);
-            /* ---- attention inputs: depth mix over the blocks, then the input norms */
-            const float *in[3] = { s->cur, s->cur, s->cur };
-            if (l->attn_res_q) {
-                team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
-                ik_sync();
-                team_mix(s, m, l->attn_res_q, l->n_attn_q, s->in3);
-                ik_sync();
-                for (int j = 0; j < 3; j++) in[j] = s->in3 + (size_t)(l->swa ? 0 : j) * E;
-            }
-            if (l->swa) {
-                team_rmsnorm(s->xq, in[0], l->attn_norm, E, m->eps);
-            } else {
-                team_rmsnorm(s->xq, in[0], l->q_norm, E, m->eps);
-                team_rmsnorm(s->xk, in[1], l->k_norm, E, m->eps);
-                team_rmsnorm(s->xv, in[2], l->v_norm, E, m->eps);
+            /* ---- attention inputs: depth mix over the blocks with the input norms folded in */
+            const int nout = l->swa ? 1 : 3;
+            {
+                const float *wn[3] = { l->swa ? l->attn_norm : l->q_norm, l->k_norm, l->v_norm };
+                float *xo[3] = { s->xq, s->xk, s->xv };
+                for (int c = 0; c < nch; c++)
+                    if (own(c, nch)) inv_c = mix_chunk(s, E, nch, c, l->attn_res_q, l->n_attn_q, nb, nout, wn, xo);
             }
             ik_sync();
             PROF(IKP_MIX);
+            float inv[3];
+            for (int j = 0; j < nout; j++) inv[j] = 1.0f / sqrtf(red(s->stB, j, nch) / (float)E + m->eps);
             const float *xk = l->swa ? s->xq : s->xk, *xv = l->swa ? s->xq : s->xv;
+            const float ik_ = l->swa ? inv[0] : inv[1], iv_ = l->swa ? inv[0] : inv[2];
             /* ---- projections */
             {
                 Job jb[8] = {
-                    { &l->wq, 0, s->xq, NULL, NULL, s->q }, { &l->wgate, 0, s->xq, NULL, NULL, s->gate },
-                    { &l->wk, 0, xk, NULL, NULL, s->kr }, { &l->wv, 0, xv, NULL, NULL, s->vr },
-                    { &l->wrel, 0, s->xq, NULL, NULL, s->rel }, { &l->wsink, 0, s->xq, NULL, NULL, s->sink },
-                    { &l->wkcp, 0, xk, NULL, NULL, s->kdyn }, { &l->wvcp, 0, xv, NULL, NULL, s->vdyn } };
+                    { &l->wq, 0, s->xq, NULL, NULL, s->q, inv[0] }, { &l->wgate, 0, s->xq, NULL, NULL, s->gate, inv[0] },
+                    { &l->wk, 0, xk, NULL, NULL, s->kr, ik_ }, { &l->wv, 0, xv, NULL, NULL, s->vr, iv_ },
+                    { &l->wrel, 0, s->xq, NULL, NULL, s->rel, inv[0] }, { &l->wsink, 0, s->xq, NULL, NULL, s->sink, inv[0] },
+                    { &l->wkcp, 0, xk, NULL, NULL, s->kdyn, ik_ }, { &l->wvcp, 0, xv, NULL, NULL, s->vdyn, iv_ } };
                 run_jobs(jb, l->swa ? 6 : 8);
             }
             ik_sync();
@@ -574,49 +603,51 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
             ik_sync();
             PROF(IKP_ATTN);
             {
-                Job jb[1] = { { &l->wo, 0, s->att, NULL, NULL, s->o } };
+                Job jb[1] = { { &l->wo, 0, s->att, NULL, NULL, s->o, 1.0f } };
                 run_jobs(jb, 1);
             }
             ik_sync();
-            /* post conv; a new block starts at every bs-th layer, else residual add */
+            /* post conv; a new block starts at every bs-th layer (its normalized copy from the
+             * attention mix's 1/rms), else residual add; then the MoE mix's statistics */
             {
                 const int newblk = il % m->bs == 0;
-                ik_split(E, &lo, &hi);
-                conv_ch(s->h, s->o, l->post_conv, hist + (size_t)2 * KVD * (NC - 1), NULL, 1, NC, (int)lo, (int)hi);
-                float *b = s->blk + (size_t)s->nb * E;
-                for (long i = lo; i < hi; i++) {
-                    if (newblk) { b[i] = s->cur[i]; s->cur[i] = s->h[i]; }
-                    else s->cur[i] += s->h[i];
-                }
-                ik_sync();
-                if (newblk) {
-                    team_rmsnorm(s->bnorm + (size_t)s->nb * E, b, NULL, E, 1e-6f);
-                    ik_sync();
-                    if (ik_tid() == 0) s->nb++;
-                    ik_sync();
-                }
+                for (int c = 0; c < nch; c++)
+                    if (own(c, nch)) {
+                        const int i0 = c * CH;
+                        conv_ch(s->h, s->o, l->post_conv, hist + (size_t)2 * KVD * (NC - 1), NULL, 1, NC, i0, i0 + CH);
+                        float *b = s->blk + (size_t)nb * E, *bn = s->bnorm + (size_t)nb * E;
+                        for (int i = i0; i < i0 + CH; i++) {
+                            if (newblk) { b[i] = s->cur[i]; bn[i] = s->cur[i] * inv_c; s->cur[i] = s->h[i]; }
+                            else s->cur[i] += s->h[i];
+                        }
+                        stats_chunk(s, E, nch, c, l->ffn_res_q, 1, nb + newblk);
+                    }
+                nb += newblk;
             }
+            ik_sync();
             PROF(IKP_OUT);
-            /* ---- MoE input: depth mix, norm */
-            team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
-            ik_sync();
-            team_mix(s, m, l->ffn_res_q, 1, s->in3);
-            ik_sync();
-            team_rmsnorm(s->h, s->in3, l->ffn_norm, E, m->eps);
+            /* ---- MoE input: depth mix with the norm folded in; int8 copy per chunk */
+            {
+                const float *wn[1] = { l->ffn_norm };
+                float *xo[1] = { s->h };
+                for (int c = 0; c < nch; c++)
+                    if (own(c, nch)) {
+                        mix_chunk(s, E, nch, c, l->ffn_res_q, 1, nb, 1, wn, xo);
+                        if (act_q8) ik_quant_x(s->xqq + c * CH, s->xqd + c, s->h + c * CH, CH);
+                    }
+            }
             ik_sync();
             PROF(IKP_MIX);
+            const float inv_f = 1.0f / sqrtf(red(s->stB, 0, nch) / (float)E + m->eps);
             /* ---- router: sigmoid scores, top-k on score + bias, normalized weights x scale */
             {
-                Job jb[1] = { { &l->router, 0, s->h, NULL, NULL, s->rlog } };
+                Job jb[1] = { { &l->router, 0, s->h, NULL, NULL, s->rlog, inv_f } };
                 run_jobs(jb, 1);
-                if (act_q8) {
-                    ik_split(E / IK_QK, &lo, &hi);
-                    for (long b = lo; b < hi; b++) ik_quant_x(s->xqq + b * IK_QK, s->xqd + b, s->h + b * IK_QK, IK_QK);
-                }
             }
             ik_sync();
+            int sel[IK_MAX_TOPK];
+            float wsel[IK_MAX_TOPK];
             {
-                int sel[IK_MAX_TOPK];
                 float best[IK_MAX_TOPK];
                 for (int k = 0; k < K; k++) { sel[k] = -1; best[k] = -INFINITY; }
                 for (int e = 0; e < m->NE; e++) {
@@ -626,40 +657,34 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
                     while (k > 0 && v > best[k - 1]) { best[k] = best[k - 1]; sel[k] = sel[k - 1]; k--; }
                     best[k] = v; sel[k] = e;
                 }
-                float wsum = 0.0f, w[IK_MAX_TOPK];
-                for (int k = 0; k < K; k++) { w[k] = sigm(s->rlog[sel[k]]); wsum += w[k]; }
+                float wsum = 0.0f;
+                for (int k = 0; k < K; k++) { wsel[k] = sigm(s->rlog[sel[k]]); wsum += wsel[k]; }
                 wsum += 1e-20f;
-                if (ik_tid() == 0)
-                    for (int k = 0; k < K; k++) { s->sel[k] = sel[k]; s->wsel[k] = w[k] / wsum * m->wscale; }
+                for (int k = 0; k < K; k++) wsel[k] = wsel[k] / wsum * m->wscale;
             }
-            ik_sync();
             PROF(IKP_ROUTER);
             /* ---- experts */
             {
                 Job jb[IK_MAX_TOPK];
                 const int q8 = act_q8 && ik_have_q8(l->gate_up.type);
                 for (int k = 0; k < K; k++)
-                    jb[k] = (Job){ &l->gate_up, s->sel[k], s->h, q8 ? s->xqq : NULL, s->xqd, s->gu + (size_t)k * 2 * F };
+                    jb[k] = (Job){ &l->gate_up, sel[k], s->h, q8 ? s->xqq : NULL, s->xqd, s->gu + (size_t)k * 2 * F, inv_f };
                 run_jobs(jb, K);
             }
             ik_sync();
             {
                 const int q8 = act_q8 && ik_have_q8(l->down.type);
-                ik_split((long)K * F, &lo, &hi);
-                for (long i = lo; i < hi; i++) {
-                    const long k = i / F, f = i % F;
-                    const float gt = s->gu[k * 2 * F + f];
-                    float up = s->gu[k * 2 * F + F + f];
-                    if (m->lbeta > 0) up = m->lbeta * tanhf(up / m->lbeta);
-                    s->act[i] = m->beta * tanhf(gt / m->beta) * sigm(gt) * up;
-                }
-                if (q8) {
-                    ik_sync();
-                    const int nbk = F / IK_QK;
-                    ik_split((long)K * nbk, &lo, &hi);
-                    for (long b = lo; b < hi; b++)
-                        ik_quant_x(s->actq + b * IK_QK, s->actd + b, s->act + b * IK_QK, IK_QK);
-                }
+                for (int a = 0; a < ach; a++)
+                    if (own(a, ach)) {
+                        for (long i = (long)a * CH; i < (long)(a + 1) * CH; i++) {
+                            const long k = i / F, f = i % F;
+                            const float gt = s->gu[k * 2 * F + f];
+                            float up = s->gu[k * 2 * F + F + f];
+                            if (m->lbeta > 0) up = m->lbeta * tanhf(up / m->lbeta);
+                            s->act[i] = m->beta * tanhf(gt / m->beta) * sigm(gt) * up;
+                        }
+                        if (q8) ik_quant_x(s->actq + (size_t)a * CH, s->actd + a, s->act + (size_t)a * CH, CH);
+                    }
             }
             ik_sync();
             PROF(IKP_EXP_UP);
@@ -668,34 +693,42 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
                 const int q8 = act_q8 && ik_have_q8(l->down.type);
                 const int nbk = F / IK_QK;
                 for (int k = 0; k < K; k++)
-                    jb[k] = (Job){ &l->down, s->sel[k], s->act + (size_t)k * F, q8 ? s->actq + (size_t)k * F : NULL,
-                                   s->actd + (size_t)k * nbk, s->ye + (size_t)k * E };
+                    jb[k] = (Job){ &l->down, sel[k], s->act + (size_t)k * F, q8 ? s->actq + (size_t)k * F : NULL,
+                                   s->actd + (size_t)k * nbk, s->ye + (size_t)k * E, 1.0f };
                 run_jobs(jb, K);
             }
             ik_sync();
             PROF(IKP_EXP_DOWN);
+            /* weighted expert sum, post conv, residual; then the next depth mix's statistics */
             {
-                ik_split(E, &lo, &hi);
-                for (long i = lo; i < hi; i++) {
-                    float acc = 0.0f;
-                    for (int k = 0; k < K; k++) acc += s->wsel[k] * s->ye[(size_t)k * E + i];
-                    s->o[i] = acc;
-                }
-                conv_ch(s->h, s->o, l->ffn_conv, hist + (size_t)(2 * KVD + E) * (NC - 1), NULL, 1, NC, (int)lo, (int)hi);
-                for (long i = lo; i < hi; i++) s->cur[i] += s->h[i];
+                const int last = il + 1 == m->L;
+                const float *nq_q = last ? m->out_res_q : m->layer[il + 1].attn_res_q;
+                const int nq = last ? 1 : m->layer[il + 1].n_attn_q;
+                for (int c = 0; c < nch; c++)
+                    if (own(c, nch)) {
+                        const int i0 = c * CH;
+                        for (int i = i0; i < i0 + CH; i++) {
+                            float acc = 0.0f;
+                            for (int k = 0; k < K; k++) acc += wsel[k] * s->ye[(size_t)k * E + i];
+                            s->o[i] = acc;
+                        }
+                        conv_ch(s->h, s->o, l->ffn_conv, hist + (size_t)(2 * KVD + E) * (NC - 1), NULL, 1, NC, i0, i0 + CH);
+                        for (int i = i0; i < i0 + CH; i++) s->cur[i] += s->h[i];
+                        stats_chunk(s, E, nch, c, nq_q, nq, nb);
+                    }
             }
             ik_sync();
             PROF(IKP_FFN_OUT);
         }
-        /* ---- output: depth mix, norm, lm_head, soft cap */
+        /* ---- output: depth mix with the norm folded in, lm_head, soft cap */
         if (want_logits) {
-            team_rmsnorm(s->curn, s->cur, NULL, E, 1e-6f);
+            const float *wn[1] = { m->out_norm };
+            float *xo[1] = { s->h };
+            for (int c = 0; c < nch; c++)
+                if (own(c, nch)) mix_chunk(s, E, nch, c, m->out_res_q, 1, nb, 1, wn, xo);
             ik_sync();
-            team_mix(s, m, m->out_res_q, 1, s->in3);
-            ik_sync();
-            team_rmsnorm(s->h, s->in3, m->out_norm, E, m->eps);
-            ik_sync();
-            Job jb[1] = { { &m->out, 0, s->h, NULL, NULL, s->logits } };
+            const float inv_o = 1.0f / sqrtf(red(s->stB, 0, nch) / (float)E + m->eps);
+            Job jb[1] = { { &m->out, 0, s->h, NULL, NULL, s->logits, inv_o } };
             run_jobs(jb, 1);
             ik_sync();
             if (m->cap > 0) {
@@ -706,6 +739,5 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
         }
     }
     s->pos++;
-    (void)HD;
     return want_logits ? s->logits : NULL;
 }

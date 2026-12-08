@@ -102,8 +102,9 @@ def main():
     ap.add_argument("--vocab", type=int, default=512)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--f32", action="store_true", help="store every weight as F32 (same values)")
+    ap.add_argument("--embd", type=int, default=CFG["n_embd"], help="embedding length (multiple of 256)")
     a = ap.parse_args()
-    c = CFG
+    c = dict(CFG, n_embd=a.embd)
     rng = np.random.default_rng(a.seed)
 
     tok_fields = []

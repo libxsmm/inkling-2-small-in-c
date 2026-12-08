@@ -36,13 +36,22 @@ $(BUILD) $(BIN):
 	mkdir -p $@
 
 TINY := tests/fixtures/tiny_v512.gguf
+TINY2 := tests/fixtures/tiny_e1024.gguf
 IDS  := 5,17,300,42,7,99,1,250,511,3,64,128,200,13,77,400,2,8,16,32,64,333
 
 $(TINY):
 	mkdir -p tests/fixtures && $(PYTHON) tools/ink2_tiny.py $@ --vocab 512
 
-test: $(BIN)/test_gq $(BIN)/ink2 $(TINY)
+$(TINY2):
+	mkdir -p tests/fixtures && $(PYTHON) tools/ink2_tiny.py $@ --vocab 512 --embd 1024 --seed 7
+
+test: $(BIN)/test_gq $(BIN)/ink2 $(TINY) $(TINY2)
 	$(BIN)/test_gq
+	$(PYTHON) tools/ink2_ref.py $(TINY2) $(BUILD)/tiny2_ref --ids $(IDS) > /dev/null
+	OMP_NUM_THREADS=1 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_t1 > /dev/null
+	OMP_NUM_THREADS=5 INK_GROUPS=2 INK_EXPERT_Q8=0 $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_g2 > /dev/null
+	cmp $(BUILD)/tiny2_t1.all.f32 $(BUILD)/tiny2_g2.all.f32 && echo "E=1024: thread/group invariance bit-identical"
+	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny2_g2.all.f32 $(BUILD)/tiny2_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
 	$(PYTHON) tools/ink2_ref.py $(TINY) $(BUILD)/tiny_ref --ids $(IDS) > /dev/null
 	OMP_NUM_THREADS=1 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_t1 > /dev/null
 	OMP_NUM_THREADS=7 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_t7 > /dev/null
