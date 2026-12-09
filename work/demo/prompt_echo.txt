@@ -1,0 +1,1 @@
+Write a minimal TCP echo server in C for Linux on port 8080, one client at a time, echoing data until the client disconnects. Reply with only the code, no comments.
