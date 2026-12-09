@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gq.h"
 #include "ink2.h"
 #include "team.h"
 
@@ -97,13 +98,21 @@ int main(int argc, char **argv)
     if (np + gen > ctx) ctx = np + gen;
     IkState *s = ik_state_new(&m, ctx);
     float *alll = all ? (float *)malloc(sizeof(float) * (size_t)np * m.nv) : NULL;
+    /* INK_PREFILL_T: prompt tokens per sweep (1..IK_MAXT); bit-identical for any value */
+    int pt = getenv("INK_PREFILL_T") ? atoi(getenv("INK_PREFILL_T")) : IK_MAXT;
+    if (pt < 1) pt = 1;
+    if (pt > IK_MAXT) pt = IK_MAXT;
+    float *rows = (float *)malloc(sizeof(float) * (size_t)IK_MAXT * m.nvp);
 
     const float *lg = NULL;
     const double t2 = ik_now();
-    for (int i = 0; i < np; i++) {
-        lg = ik_forward(&m, s, tok[i], all || i == np - 1);
-        if (!lg && (all || i == np - 1)) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
-        if (all) memcpy(alll + (size_t)i * m.nv, lg, sizeof(float) * m.nv);
+    for (int i = 0; i < np; i += pt) {
+        const int n = np - i < pt ? np - i : pt;
+        float *lr[IK_MAXT];
+        for (int t = 0; t < n; t++) lr[t] = all || i + t == np - 1 ? rows + (size_t)t * m.nvp : NULL;
+        if (ik_forward_n(&m, s, tok + i, n, lr, NULL, NULL, 0) != 0) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
+        for (int t = 0; t < n; t++) if (all) memcpy(alll + (size_t)(i + t) * m.nv, lr[t], sizeof(float) * m.nv);
+        if (i + n == np) lg = lr[n - 1];
     }
     const double t3 = ik_now();
     if (all) {
@@ -164,6 +173,26 @@ int main(int argc, char **argv)
                 printf("\n");
             }
             printf("  %-16s wall %6.3f  %.3f GB/token  %.0f GB/s\n", "total", 1e3 * tw / n, tb / 1e9, tb * n / tw / 1e9);
+        }
+    }
+    /* INK_BENCH_T=1: the cost of one sweep of T = 1..IK_MAXT tokens at the current position
+     * (a speculative verify), each followed by a free rewind */
+    if (getenv("INK_BENCH_T") && atoi(getenv("INK_BENCH_T")) > 0) {
+        const int p0 = ik_state_pos(s), reps = 10;
+        int tt[IK_MAXT];
+        for (int t = 0; t < IK_MAXT; t++) tt[t] = tok[t % np];
+        for (int T = 1; T <= IK_MAXT && p0 + T <= ik_state_ctx(s); T++) {
+            float *lr[IK_MAXT];
+            for (int t = 0; t < T; t++) lr[t] = rows + (size_t)t * m.nvp;
+            double best = 1e30;
+            for (int r = 0; r < reps; r++) {
+                const double a = ik_now();
+                ik_forward_n(&m, s, tt, T, lr, NULL, NULL, 0);
+                const double d = ik_now() - a;
+                if (d < best) best = d;
+                ik_state_set_pos(s, p0);
+            }
+            printf("sweep T=%d: %.2f ms (%.2f ms/token)\n", T, 1e3 * best, 1e3 * best / T);
         }
     }
     ik_state_free(s);

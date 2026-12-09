@@ -85,6 +85,15 @@ int      ik_state_snapshot(IkState *s, int k);
 int      ik_state_restore(IkState *s, int k);
 /* One token at the next position. Returns the logits [nv] when want_logits, else NULL. */
 const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits);
+/* T <= IK_MAXT tokens at the next T positions in one sweep (weights and each routed expert read
+ * once for all of them); per token bit-identical to T ik_forward calls. lrow[t] (nvp floats) gets
+ * token t's logits unless lrow or lrow[t] is NULL. taps (or NULL): [T][ntap_l + 1][E], the
+ * inputs of layers tap_l[] and the final-norm output (the DSpark target features). 0 = ok. */
+int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *const *lrow,
+                 float *taps, const int *tap_l, int ntap_l);
+/* Rewind to an earlier position: free within the last IK_MAXT positions (positional rings and
+ * caches keep everything before it) */
+void ik_state_set_pos(IkState *s, int pos);
 
 /* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c) */
 int ik_serve(const IkModel *m, IkState *s, const char *path);

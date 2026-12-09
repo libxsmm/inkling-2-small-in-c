@@ -75,6 +75,10 @@ test: $(BIN)/test_gq $(BIN)/ink2 $(TINY) $(TINY2)
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_long_c1g3.all.f32 $(BUILD)/tiny_long_c0.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
 	$(PYTHON) tools/ink2_ref.py $(TINY) $(BUILD)/tiny_long_ref --ids $(IDS_LONG) > /dev/null
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_long_c1g3.all.f32 $(BUILD)/tiny_long_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
+	for T in 1 3 8; do OMP_NUM_THREADS=7 INK_GROUPS=3 INK_PREFILL_T=$$T $(BIN)/ink2 $(TINY) --ids $(IDS_LONG) --gen 1 --all $(BUILD)/tiny_long_T$$T > /dev/null || exit 1; done
+	cmp $(BUILD)/tiny_long_T1.all.f32 $(BUILD)/tiny_long_T3.all.f32 && cmp $(BUILD)/tiny_long_T1.all.f32 $(BUILD)/tiny_long_T8.all.f32 && echo "multi-token sweeps (T = 1, 3, 8): bit-identical"
+	for T in 1 5; do OMP_NUM_THREADS=6 INK_GROUPS=3 INK_TRUNK_Q8=1 INK_EXPERT_Q8=1 INK_PREFILL_T=$$T $(BIN)/ink2 $(TINY2) --ids $(IDS) --gen 1 --all $(BUILD)/tiny2_q8_T$$T > /dev/null || exit 1; done
+	cmp $(BUILD)/tiny2_q8_T1.all.f32 $(BUILD)/tiny2_q8_T5.all.f32 && echo "int8, multi-token sweeps (T = 1, 5): bit-identical"
 	@echo "make test: OK"
 
 clean:
