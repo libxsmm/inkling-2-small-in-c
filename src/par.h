@@ -54,4 +54,12 @@ typedef struct { uint64_t v; char pad[56]; } IkFlag;
 void ik_gather(IkFlag *flag, float *const *buf, const int *lo, const int *hi, int nseg, int stride,
                uint64_t seq, const Me *me);
 
+/* The same for several buffers under one flag, without the barrier before: every thread of
+ * the group calls it once its own writes are done; the arrival that brings arrive[g] to
+ * target publishes (arrive[g] counts every such gather of the group, so target = calls so
+ * far x group size). Ends with a group barrier. */
+typedef struct { float *const *buf; const int *lo, *hi; int nseg, stride; } IkGSeg;
+void ik_gather_v(IkFlag *flag, IkFlag *arrive, uint64_t target, const IkGSeg *sg, int ns, uint64_t seq,
+                 const Me *me);
+
 #endif /* IK_PAR_H */

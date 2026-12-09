@@ -14,13 +14,26 @@ DRAFT=/scratch/egeorgan/models/Inkling-2-Small-GGUF/Inkling-2-Small-DSpark-BF16.
 cd "$ROOT"
 OUT=$ROOT/work/runs/spec-$SLURM_JOB_ID
 mkdir -p "$OUT"
-make -j64 BUILD=build-gnr BIN=bin-gnr bin-gnr/ink2 2>&1 | grep -E " error" || true
+B=bin-gnr
+if [[ -n "${ICX:-}" ]]; then
+    # icx + Intel OpenMP (libiomp5); the same strict fp model as the gcc build
+    set +u
+    source /swtools/intel/2026.0/oneapi-vars.sh > /dev/null 2>&1 || source /swtools/intel/setvars.sh > /dev/null 2>&1
+    set -u
+    B=bin-icx
+    make -j64 CC=icx BUILD=build-icx BIN=bin-icx \
+        CFLAGS="-O3 -march=native -qopenmp -ffp-contract=off -fno-fast-math -std=gnu11 -g" \
+        LDLIBS="-qopenmp -lnuma -lm" bin-icx/ink2 2>&1 | grep -E " error|rror:" || true
+    export KMP_BLOCKTIME=${KMP_BLOCKTIME:-infinite}
+else
+    make -j64 BUILD=build-gnr BIN=bin-gnr bin-gnr/ink2 2>&1 | grep -E " error" || true
+fi
 IDS=$(cat ${IDSF:-work/demo/prompt_echo.ids})
 GEN=${GEN:-200}
 run() {   # label env...
     local lab=$1; shift
     env OMP_NUM_THREADS=256 OMP_PROC_BIND=close OMP_PLACES=cores INK_EXPERT_Q8=1 INK_TRUNK_Q8=1 "$@" \
-        bin-gnr/ink2 "$MODEL" --ids "$IDS" --gen $GEN ${ARGS:-} > "$OUT/$lab.txt" 2>&1
+        $B/ink2 "$MODEL" --ids "$IDS" --gen $GEN ${ARGS:-} > "$OUT/$lab.txt" 2>&1
     echo "== $lab $*"
     grep -E "dspark:|prompt|decode|error|failed" "$OUT/$lab.txt"
     grep "^greedy:" "$OUT/$lab.txt" | head -c 300; echo

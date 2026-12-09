@@ -83,6 +83,7 @@ struct IkState {
     int snap_pos[IK_SNAPS];
     IkFlag flag[NGATH][IK_MAXG] __attribute__((aligned(64)));
     IkFlag cnt[IK_MAXG];                 /* per group: dynamic task claims of the current sweep */
+    IkFlag arr[IK_MAXG];                 /* per group: gather arrivals of the current sweep */
 };
 
 static GBuf tview(const IkState *s, int g, int t)
@@ -370,13 +371,53 @@ void ik_gather(IkFlag *flag, float *const *buf, const int *lo, const int *hi, in
     gsync(me);
 }
 
-/* the target's gathers: kind k of a GBuf field (boff), all groups' replicas */
-static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi, int nseg, int stride,
-                   uint64_t seq, const Me *me)
+void ik_gather_v(IkFlag *flag, IkFlag *arrive, uint64_t target, const IkGSeg *sg, int ns, uint64_t seq,
+                 const Me *me)
 {
-    float *buf[IK_MAXG];
-    for (int h = 0; h < ik_g.ng; h++) buf[h] = *(float *const *)((const char *)&s->gb[h] + boff);
-    ik_gather(s->flag[k], buf, lo, hi, nseg, stride, seq, me);
+    const int G = ik_g.ng, g = me->g;
+    if (sync_off) return;
+    if (G == 1) { gsync(me); return; }
+    if (__atomic_add_fetch(&arrive[g].v, 1, __ATOMIC_ACQ_REL) == target)
+        __atomic_store_n(&flag[g].v, seq, __ATOMIC_RELEASE);
+    long tot = 0;
+    for (int i = 0; i < ns; i++)
+        for (int h = 0; h < G; h++) if (h != g) tot += (long)(sg[i].hi[h] - sg[i].lo[h]) * sg[i].nseg;
+    const long a = tot * me->r / me->n, bnd = tot * (me->r + 1) / me->n;
+    long base = 0;
+    for (int i = 0; i < ns && base < bnd; i++)
+        for (int h = 0; h < G && base < bnd; h++) {
+            if (h == g) continue;
+            const IkGSeg *s = &sg[i];
+            const long n = (long)(s->hi[h] - s->lo[h]) * s->nseg;
+            if (base + n > a && n > 0) {
+                while ((int64_t)(__atomic_load_n(&flag[h].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+                const float *src = s->buf[h];
+                float *d = s->buf[g];
+                const long x0 = a > base ? a - base : 0, x1 = bnd < base + n ? bnd - base : n;
+                const int len = s->hi[h] - s->lo[h];
+                for (long x = x0; x < x1;) {
+                    const long j = x / len, o = x % len, c = (len - o) < (x1 - x) ? (len - o) : (x1 - x);
+                    const size_t at = (size_t)j * s->stride + s->lo[h] + o;
+                    memcpy(d + at, src + at, sizeof(float) * (size_t)c);
+                    x += c;
+                }
+            }
+            base += n;
+        }
+    gsync(me);
+}
+
+/* the target's gathers: kind k of GBuf fields (boff), all groups' replicas, no barrier before */
+static void gather_a(IkState *s, int k, int ns, const size_t *boff, const int *const *lo, const int *const *hi,
+                     const int *nseg, const int *stride, uint64_t seq, uint64_t target, const Me *me)
+{
+    float *buf[4][IK_MAXG];
+    IkGSeg sg[4];
+    for (int i = 0; i < ns; i++) {
+        for (int h = 0; h < ik_g.ng; h++) buf[i][h] = *(float *const *)((const char *)&s->gb[h] + boff[i]);
+        sg[i] = (IkGSeg){ buf[i], lo[i], hi[i], nseg[i], stride[i] };
+    }
+    ik_gather_v(s->flag[k], s->arr, target, sg, ns, seq, me);
 }
 
 static inline void clip_vec(float *x, int n, float t)
@@ -417,7 +458,12 @@ static void conv_ring(float *y, const float *x, const float *w, const float *rin
 #define TICK(ph) do { if (ik_prof_on) { const double t_ = ik_now(); ik_prof_work[tid][ph] += t_ - tp_; tp_ = t_; } } while (0)
 #define SYNC(ph) do { if (ik_prof_on) { const double t_ = ik_now(); ik_prof_work[tid][ph] += t_ - tp_; gsync(&me); \
                       tp_ = ik_now(); ik_prof_wait[tid][ph] += tp_ - t_; } else gsync(&me); } while (0)
-#define GATHER(ph, ...) do { const double t_ = ik_prof_on ? ik_now() : 0; gather(s, __VA_ARGS__, seq++, &me); \
+/* a gather straight after this thread's writes (no barrier before): GATHERA(ph, kind, field, lo, hi, nseg, stride) */
+#define GATHERA(ph, k, f, lo_, hi_, ns_, st_) do { const size_t bo_[1] = { OFF(f) }; const int *l_[1] = { lo_ }, *h_[1] = { hi_ }; \
+                      const int n_[1] = { ns_ }, s_[1] = { st_ }; GATHERV(ph, k, 1, bo_, l_, h_, n_, s_); } while (0)
+#define GATHERV(ph, k, nb_, bo, l, h, nsg_, st) do { if (ik_prof_on) { const double t_ = ik_now(); ik_prof_work[tid][ph] += t_ - tp_; tp_ = t_; } \
+                      const double t_ = ik_prof_on ? ik_now() : 0; narr++; \
+                      gather_a(s, k, nb_, bo, l, h, nsg_, st, seq++, (uint64_t)narr * me.n, &me); \
                       if (ik_prof_on) { tp_ = ik_now(); ik_prof_wait[tid][ph] += tp_ - t_; } } while (0)
 #define OFF(field) offsetof(GBuf, field)
 
@@ -479,7 +525,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         flo[g] = m->layer[0].gate_up.lo[g]; fhi[g] = m->layer[0].gate_up.hi[g];
     }
     const uint64_t seq0 = ++s->step * 1024;
-    for (int g = 0; g < G; g++) s->cnt[g].v = 0;
+    for (int g = 0; g < G; g++) s->cnt[g].v = s->arr[g].v = 0;
 
 #pragma omp parallel
     {
@@ -488,6 +534,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         const int g = me.g;
         IkFlag *cnt = &s->cnt[g];
         uint64_t cb = 0;
+        int narr = 0;
         GBuf bt[IK_MAXT];
         for (int t = 0; t < T; t++) bt[t] = tview(s, g, t);
         const GBuf *b = &bt[0];              /* the token-independent buffers */
@@ -711,17 +758,17 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                         ik_quant_x((int8_t *)bt[t].attq + a0, bt[t].atts + a0 / CH, bt[t].att + a0, CH);
                     }
                 }
-            SYNC(IKP_ATTN);
             if (woq && wo_al) {
                 int alo[IK_MAXG], ahi[IK_MAXG], slo[IK_MAXG], shi[IK_MAXG];
                 for (int h = 0; h < G; h++) {
                     alo[h] = qlo[h] / 4; ahi[h] = qhi[h] / 4;
                     slo[h] = qlo[h] / CH; shi[h] = qhi[h] / CH;
                 }
-                GATHER(IKP_ATTN, GA_ATQ, OFF(attq), alo, ahi, T, HD / 4);
-                GATHER(IKP_ATTN, GA_ATS, OFF(atts), slo, shi, T, HD / CH);
+                const size_t bo[2] = { OFF(attq), OFF(atts) };
+                const int *lo2[2] = { alo, slo }, *hi2[2] = { ahi, shi }, ns2[2] = { T, T }, st2[2] = { HD / 4, HD / CH };
+                GATHERV(IKP_ATTN, GA_ATQ, 2, bo, lo2, hi2, ns2, st2);
             } else {
-                GATHER(IKP_ATTN, GA_ATT, OFF(att), qlo, qhi, T, HD);
+                GATHERA(IKP_ATTN, GA_ATT, att, qlo, qhi, T, HD);
                 if (woq) {
                     for (int x = 0; x < T * (HD / CH); x++)
                         if (own(x, T * (HD / CH), &me)) {
@@ -739,8 +786,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 Job jb[1] = { { &l->wo, 0, X, woq ? XQ : NULL, XD, Y, NULL } };
                 ik_run_jobs(jb, 1, T, &me);
             }
-            SYNC(IKP_WO);
-            GATHER(IKP_WO, GA_O, OFF(o), elo, ehi, T, E);
+            GATHERA(IKP_WO, GA_O, o, elo, ehi, T, E);
             /* post conv; a new block starts at every bs-th layer (its normalized copy from the
              * attention mix's 1/rms), else residual add; then the MoE mix's statistics */
             {
@@ -795,8 +841,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                         Y[t][r] = sigm(Y[t][r]);
                     }
             }
-            SYNC(IKP_ROUTER);
-            GATHER(IKP_ROUTER, GA_RLOG, OFF(rlog), nlo, nhi, T, m->NE);
+            GATHERA(IKP_ROUTER, GA_RLOG, rlog, nlo, nhi, T, m->NE);
             /* ---- top-k on score + bias over the local replica; normalized weights x scale; then
              * the union of the tokens' experts, each with its tokens and their slots */
             int sel[IK_MAXT][IK_MAX_TOPK], nU = 0;
@@ -879,8 +924,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 }
                 if (T > 1) cb += ntask + me.n;
             }
-            SYNC(IKP_EXP_UP);
-            GATHER(IKP_ACT, GA_ACT, OFF(act), flo, fhi, T * K, F);
+            GATHERA(IKP_ACT, GA_ACT, act, flo, fhi, T * K, F);
             if (act_q8 && ik_have_q8(l->down.type)) {
                 for (int a = 0; a < T * ach; a++)
                     if (own(a, T * ach, &me)) {
@@ -921,8 +965,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                         }
                 }
             }
-            SYNC(IKP_EXP_DOWN);
-            GATHER(IKP_EXP_DOWN, GA_Y, OFF(ysum), elo, ehi, T, E);
+            GATHERA(IKP_EXP_DOWN, GA_Y, ysum, elo, ehi, T, E);
             /* post conv, residual; then the next depth mix's statistics */
             {
                 const int last = il + 1 == m->L;

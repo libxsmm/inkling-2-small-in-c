@@ -65,6 +65,7 @@ struct IkDraft {
     int vlo[IK_MAXG], vhi[IK_MAXG];
     DBuf gb[IK_MAXG];
     IkFlag flag[DG_N][IK_MAXG] __attribute__((aligned(64)));
+    IkFlag arr[IK_MAXG];                 /* per group: gather arrivals of the current proposal */
     uint64_t step;
     long blocks, drafted;
     double t_ctx, t_draft;
@@ -373,7 +374,9 @@ static void head_norm(float *x, const float *w, int n, float eps)
 #define DGATHER(k, field, lo, hi, nseg, stride) do {                                      \
         float *bf_[IK_MAXG];                                                              \
         for (int h_ = 0; h_ < ik_g.ng; h_++) bf_[h_] = d->gb[h_].field;                   \
-        ik_gather(d->flag[k], bf_, lo, hi, nseg, stride, seq++, &me);                     \
+        const IkGSeg sg_ = { bf_, lo, hi, nseg, stride };                                 \
+        narr++;                                                                           \
+        ik_gather_v(d->flag[k], d->arr, (uint64_t)narr * me.n, &sg_, 1, seq++, &me);      \
     } while (0)
 
 /* ------------------------------------------------------------------ context */
@@ -480,6 +483,7 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
     }
     const double t0 = ik_now();
     const uint64_t seq0 = ++d->step * 1024;
+    for (int g = 0; g < G; g++) d->arr[g].v = 0;
     int toks[IK_MAXT];
 #pragma omp parallel
     {
@@ -487,6 +491,7 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
         const int g = me.g;
         DBuf *b = &d->gb[g];
         uint64_t seq = seq0;
+        int narr = 0;
         const int kv0 = m->kv0[g], nkg = m->kv1[g] - kv0, nkvd = nkg * D, nhg = m->h1[g] - m->h0[g];
         /* block inputs: the anchor's embedding through tok_norm, then the mask rows */
         for (int c = 0; c < nch; c++)
@@ -617,7 +622,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                     const float iv = 1.0f / sum;
                     for (int i = 0; i < D; i++) ah[i] *= iv;
                 }
-            DSYNC();
             DGATHER(DG_ATT, att, qlo, qhi, T, HD);
             for (int c = 0; c < T * HD / CH; c++)
                 if (own(c, T * HD / CH, &me)) ik_quant_x(b->attq + (size_t)c * CH, b->attd + c, b->att + (size_t)c * CH, CH);
@@ -630,7 +634,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                 const Job jb[1] = { { &l->wo, 0, XF, JQ(XQ), XD, Y, NULL } };
                 ik_run_jobs(jb, 1, T, &me);
             }
-            DSYNC();
             DGATHER(DG_O, o, elo, ehi, T, E);
             /* residual, ffn norm */
             for (int c = 0; c < nch; c++)
@@ -673,7 +676,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                         }
                 }
             }
-            DSYNC();
             DGATHER(DG_ACT, act, flo, fhi, T, F);
             for (int c = 0; c < T * F / CH; c++)
                 if (own(c, T * F / CH, &me)) ik_quant_x(b->actq + (size_t)c * CH, b->actd + c, b->act + (size_t)c * CH, CH);
@@ -686,7 +688,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                 const Job jb[1] = { { &l->down, 0, XF, JQ(XQ), XD, Y, NULL } };
                 ik_run_jobs(jb, 1, T, &me);
             }
-            DSYNC();
             DGATHER(DG_Y, y, elo, ehi, T, E);
             for (int c = 0; c < nch; c++)
                 if (own(c, nch, &me))
@@ -750,7 +751,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                 const Job jb[1] = { { &d->joint, 0, XF, JQ(XQ), XD, Y, NULL } };
                 ik_run_jobs(jb, 1, 1, &me);
             }
-            DSYNC();
             DGATHER(DG_J, jout, d->joint.lo, d->joint.hi, 1, 0);
             for (int c = 0; c < R / CH; c++)
                 if (own(c, R / CH, &me)) {
@@ -794,7 +794,6 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                 b->best[2 * g] = bv;
                 b->best[2 * g + 1] = bi;
             }
-            DSYNC();
             DGATHER(DG_BEST, best, blo, bhi, 1, 0);
             {
                 float bv = -INFINITY, bi = -1;

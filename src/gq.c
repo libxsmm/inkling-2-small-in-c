@@ -346,12 +346,13 @@ AI void q6k_row_g(float *const *Y, const float *const *X, const BQ6K *b, int in,
         for (int h = 0; h < 2; h++) {
             __m512i q[2];
             q6k_half(b->ql + 64 * h, b->qh + 32 * h, &q[0], &q[1]);
-#pragma GCC unroll 8
-            for (int k = 0; k < 8; k++) {
-                const __m512 w = _mm512_mul_ps(I8X16(q[k >> 2], k & 3), _mm512_set1_ps(d * b->scales[8 * h + k]));
-                for (int g = 0; g < G; g++)
-                    a[g][k & 3] = _mm512_fmadd_ps(w, _mm512_loadu_ps(X[g] + i + 128 * h + 16 * k), a[g][k & 3]);
-            }
+#define Q6K_K(k) do {                                                                                     \
+                const __m512 w = _mm512_mul_ps(I8X16(q[(k) >> 2], (k) & 3), _mm512_set1_ps(d * b->scales[8 * h + (k)])); \
+                for (int g = 0; g < G; g++)                                                               \
+                    a[g][(k) & 3] = _mm512_fmadd_ps(w, _mm512_loadu_ps(X[g] + i + 128 * h + 16 * (k)), a[g][(k) & 3]); \
+            } while (0)
+            Q6K_K(0); Q6K_K(1); Q6K_K(2); Q6K_K(3); Q6K_K(4); Q6K_K(5); Q6K_K(6); Q6K_K(7);
+#undef Q6K_K
         }
     }
     for (int g = 0; g < G; g++) Y[g][o] = v512_sum(a[g]);
