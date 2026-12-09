@@ -47,12 +47,12 @@ const char *const ik_prof_name[IKP_N] = {
 #define ACK 256          /* most attention chunks per head and position */
 #define IK_MAXGQ 8       /* q heads per kv head */
 #define NR 16            /* positional ring slots: >= NC - 1 + IK_MAXT, so IK_MAXT positions rewind for free */
-#define NGATH 5
-enum { GA_ATT, GA_O, GA_RLOG, GA_ACT, GA_Y };
+#define NGATH 7
+enum { GA_ATT, GA_O, GA_RLOG, GA_ACT, GA_Y, GA_ATQ, GA_ATS };
 
 /* per-token buffers ([IK_MAXT][size] each; a token's view offsets them by t * size) */
 #define TOKF(X) X(cur) X(blk) X(bnorm) X(xq) X(xk) X(xv) X(q) X(gate) X(kr) X(vr) X(rel) X(sink) X(kdyn) X(vdyn) \
-                X(att) X(o) X(h) X(rlog) X(act) X(ysum) X(stA) X(stB) X(xqd) X(actd) X(dxq)
+                X(att) X(o) X(h) X(rlog) X(act) X(ysum) X(stA) X(stB) X(xqd) X(actd) X(dxq) X(attq) X(atts)
 #define TOKQ(X) X(xqq) X(actq) X(xq8)
 typedef struct {
 #define DECLF(f) float *f;
@@ -171,6 +171,7 @@ IkState *ik_state_new_slack(const IkModel *m, int ctx, int swa_slack)
     ts->cur = E; ts->blk = (size_t)IK_MAX_BLOCKS * E; ts->bnorm = (size_t)IK_MAX_BLOCKS * E;
     ts->xq = ts->xk = ts->xv = ts->o = ts->h = ts->ysum = E;
     ts->q = ts->gate = ts->att = HD; ts->kr = ts->vr = KVD;
+    ts->attq = HD / 4; ts->atts = HD / CH;   /* attq: HD int8 values in float units */
     ts->rel = (size_t)m->R * m->H; ts->sink = m->H;
     ts->kdyn = ts->vdyn = (size_t)m->NC * m->KV;
     ts->rlog = m->NE; ts->act = (size_t)m->K * m->F;
@@ -288,7 +289,7 @@ static float mix_chunk(GBuf *b, int E, int nch, int c, const float *q, int nq, i
     return inv_c;
 }
 
-static int act_q8 = -1, trunk_q8;
+static int act_q8 = -1, trunk_q8, wo_q8, wo_al;
 
 /* Dynamic tasks within a group: one counter per sweep; a phase of n tasks hands out claims
  * cb .. cb + n - 1 and every thread stops at its first claim past them, so the next phase
@@ -420,14 +421,16 @@ static void conv_ring(float *y, const float *x, const float *w, const float *rin
                       if (ik_prof_on) { tp_ = ik_now(); ik_prof_wait[tid][ph] += tp_ - t_; } } while (0)
 #define OFF(field) offsetof(GBuf, field)
 
-/* K and V of kv head kh at position p from token view b: conv over the position ring, clip /
- * norm; stored in the cache slot and the raw inputs in the ring */
+/* K and V of kv head kh at position p from token view b: conv over the position ring (inputs of
+ * positions >= pb from bk / bv: the current sweep's), clip / norm; stored in the cache slot
+ * and the raw inputs in the ring */
 static void kv_at(const IkModel *m, const IkLayer *l, int g, const GBuf *b, float *ring, float *kc, float *vc,
-                  int p, int slot, int kh, int kl, int nkvd, float *kcur, float *vcur)
+                  int p, int slot, int kh, int kl, int nkvd, const float *const *bk, const float *const *bv, int pb,
+                  float *kcur, float *vcur)
 {
     const int D = m->D, KVD = m->KV * D, NC = m->NC, c0 = kh * D;
-    conv_ring(kcur, b->kr + c0, IK_P(m, g, l->k_conv), ring, 2 * (size_t)KVD, p, NULL, 0, l->swa ? NULL : b->kdyn, D, NC, c0, c0 + D);
-    conv_ring(vcur, b->vr + c0, IK_P(m, g, l->v_conv), ring + KVD, 2 * (size_t)KVD, p, NULL, 0, l->swa ? NULL : b->vdyn, D, NC, c0, c0 + D);
+    conv_ring(kcur, b->kr + c0, IK_P(m, g, l->k_conv), ring, 2 * (size_t)KVD, p, bk, pb, l->swa ? NULL : b->kdyn, D, NC, c0, c0 + D);
+    conv_ring(vcur, b->vr + c0, IK_P(m, g, l->v_conv), ring + KVD, 2 * (size_t)KVD, p, bv, pb, l->swa ? NULL : b->vdyn, D, NC, c0, c0 + D);
     clip_vec(kcur, D, m->qk_clip);
     float ss = 0.0f;
     for (int i = 0; i < D; i++) ss += vcur[i] * vcur[i];
@@ -453,6 +456,11 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         act_q8 = e && atoi(e) > 0 && ik_have_q8(m->layer[0].gate_up.type);
         sync_off = getenv("INK_SYNC_OFF") && atoi(getenv("INK_SYNC_OFF")) > 0;
         trunk_q8 = getenv("INK_TRUNK_Q8") && atoi(getenv("INK_TRUNK_Q8")) > 0;
+        /* INK_WO_Q8=0: the attention output stays fp32 into wo. wo_al: every group's heads are
+         * whole 256-blocks, so each block is quantized by its merger and exchanged as int8 */
+        wo_q8 = !(getenv("INK_WO_Q8") && atoi(getenv("INK_WO_Q8")) == 0) && HD % CH == 0;
+        wo_al = CH % D == 0;
+        for (int g = 0; g < G; g++) if ((m->h0[g] * D) % CH || (m->h1[g] * D) % CH) wo_al = 0;
     }
     float tau[IK_MAXT];
     for (int t = 0; t < T; t++) tau[t] = 1.0f + m->alpha * logf(fmaxf(1.0f, (float)(pos + t + 1) * (1.0f / m->floor_)));
@@ -470,7 +478,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         nlo[g] = m->layer[0].router.lo[g]; nhi[g] = m->layer[0].router.hi[g];
         flo[g] = m->layer[0].gate_up.lo[g]; fhi[g] = m->layer[0].gate_up.hi[g];
     }
-    const uint64_t seq0 = ++s->step * 256;
+    const uint64_t seq0 = ++s->step * 1024;
     for (int g = 0; g < G; g++) s->cnt[g].v = 0;
 
 #pragma omp parallel
@@ -586,12 +594,15 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
             float *kvr = b->kvring + (size_t)il * NR * 2 * KVD;
             const int cap = s->cap[il];
             if (T > 1) {
-                for (int kl = 0; kl < nkg; kl++)
-                    if (own(kl, nkg, &me))
-                        for (int t = 0; t < T; t++) {
-                            float kcur[256], vcur[256];
-                            kv_at(m, l, g, &bt[t], kvr, b->kc[il], b->vc[il], pos + t, (pos + t) % cap, kv0 + kl, kl, nkvd, kcur, vcur);
-                        }
+                const float *bk[IK_MAXT], *bv[IK_MAXT];
+                for (int t = 0; t < T; t++) { bk[t] = bt[t].kr; bv[t] = bt[t].vr; }
+                for (int x = 0; x < nkg * T; x++)
+                    if (own(x, nkg * T, &me)) {
+                        const int kl = x / T, t = x % T;
+                        float kcur[256], vcur[256];
+                        kv_at(m, l, g, &bt[t], kvr, b->kc[il], b->vc[il], pos + t, (pos + t) % cap, kv0 + kl, kl, nkvd,
+                              bk, bv, pos, kcur, vcur);
+                    }
                 SYNC(IKP_QKV);
             }
             {
@@ -633,7 +644,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                     }
                     float kcur[256], vcur[256];
                     const int fused = T == 1 && jb == p;
-                    if (fused) kv_at(m, l, g, v, kvr, b->kc[il], b->vc[il], p, p % cap, kh, kl, nkvd, kcur, vcur);
+                    if (fused) kv_at(m, l, g, v, kvr, b->kc[il], b->vc[il], p, p % cap, kh, kl, nkvd, NULL, NULL, 0, kcur, vcur);
                     /* online softmax over sub-blocks of 32 positions */
                     for (int jt = ja; jt <= jb; jt += 32) {
                         const int je = jt + 31 < jb ? jt + 31 : jb;
@@ -676,10 +687,13 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 }
             }
             SYNC(IKP_QKV);
-            /* ---- merge each (head, token)'s chunks in chunk order with the zero sink logit; gate */
-            for (int hx = 0; hx < nhg * T; hx++)
-                if (own(hx, nhg * T, &me)) {
-                    const int hh = hx / T, t = hx % T, h = m->h0[g] + hh;
+            /* ---- merge each (head, token)'s chunks in chunk order with the zero sink logit; gate.
+             * int8 wo: items are (256-block of heads, token), the block quantized by its merger */
+            const int woq = trunk_q8 && wo_q8 && ik_have_q8(l->wo.type), hpb = woq && wo_al ? CH / D : 1;
+            for (int hx = 0; hx < nhg / hpb * T; hx++)
+                if (own(hx, nhg / hpb * T, &me))
+                for (int hh = hx / T * hpb, t = hx % T; hh < (hx / T + 1) * hpb; hh++) {
+                    const int h = m->h0[g] + hh;
                     const float *pp = b->apart + ((size_t)hh * IK_MAXT + t) * (ACK + 1) * (D + 2);
                     float mxa = 0.0f;
                     for (int c = 0; c < nckt[t]; c++) mxa = fmaxf(mxa, pp[(size_t)c * (D + 2)]);
@@ -692,14 +706,37 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                     }
                     const float iv = 1.0f / sa;
                     for (int i = 0; i < D; i++) ah[i] *= iv * sigm(bt[t].gate[(size_t)h * D + i]);
+                    if (woq && wo_al && hh % hpb == hpb - 1) {
+                        const int a0 = (h + 1 - hpb) * D;
+                        ik_quant_x((int8_t *)bt[t].attq + a0, bt[t].atts + a0 / CH, bt[t].att + a0, CH);
+                    }
                 }
             SYNC(IKP_ATTN);
-            GATHER(IKP_ATTN, GA_ATT, OFF(att), qlo, qhi, T, HD);
+            if (woq && wo_al) {
+                int alo[IK_MAXG], ahi[IK_MAXG], slo[IK_MAXG], shi[IK_MAXG];
+                for (int h = 0; h < G; h++) {
+                    alo[h] = qlo[h] / 4; ahi[h] = qhi[h] / 4;
+                    slo[h] = qlo[h] / CH; shi[h] = qhi[h] / CH;
+                }
+                GATHER(IKP_ATTN, GA_ATQ, OFF(attq), alo, ahi, T, HD / 4);
+                GATHER(IKP_ATTN, GA_ATS, OFF(atts), slo, shi, T, HD / CH);
+            } else {
+                GATHER(IKP_ATTN, GA_ATT, OFF(att), qlo, qhi, T, HD);
+                if (woq) {
+                    for (int x = 0; x < T * (HD / CH); x++)
+                        if (own(x, T * (HD / CH), &me)) {
+                            const int t = x / (HD / CH), c = x % (HD / CH);
+                            ik_quant_x((int8_t *)bt[t].attq + c * CH, bt[t].atts + c, bt[t].att + c * CH, CH);
+                        }
+                    SYNC(IKP_ATTN);
+                }
+            }
             {
-                const float *X[IK_MAXT];
+                const float *X[IK_MAXT], *XD[IK_MAXT];
+                const int8_t *XQ[IK_MAXT];
                 float *Y[IK_MAXT];
-                for (int t = 0; t < T; t++) { X[t] = bt[t].att; Y[t] = bt[t].o; }
-                Job jb[1] = { { &l->wo, 0, X, NULL, NULL, Y, NULL } };
+                for (int t = 0; t < T; t++) { X[t] = bt[t].att; XQ[t] = (const int8_t *)bt[t].attq; XD[t] = bt[t].atts; Y[t] = bt[t].o; }
+                Job jb[1] = { { &l->wo, 0, X, woq ? XQ : NULL, XD, Y, NULL } };
                 ik_run_jobs(jb, 1, T, &me);
             }
             SYNC(IKP_WO);
@@ -742,12 +779,21 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
             SYNC(IKP_FMIX);
             float inv_f[IK_MAXT];
             for (int t = 0; t < T; t++) inv_f[t] = 1.0f / sqrtf(red(bt[t].stB, 0, nch) / (float)E + m->eps);
+            /* router: rows of this group's expert slice split over its threads; the thread that
+             * computes a logit also turns it into the sigmoid score, so the gathered replica holds
+             * scores and the top-k below needs no exponentials */
             {
+                const IkMat *w = &l->router;
+                const int nr = ik_mat_rows(w, g), r0 = (int)((long)nr * me.r / me.n), r1 = (int)((long)nr * (me.r + 1) / me.n);
                 const float *X[IK_MAXT];
                 float *Y[IK_MAXT];
-                for (int t = 0; t < T; t++) { X[t] = bt[t].h; Y[t] = bt[t].rlog; }
-                Job jb[1] = { { &l->router, 0, X, NULL, NULL, Y, inv_f } };
-                ik_run_jobs(jb, 1, T, &me);
+                for (int t = 0; t < T; t++) { X[t] = bt[t].h; Y[t] = bt[t].rlog + w->lo[g]; }
+                if (r0 < r1) ik_rows_P(w->type, Y, X, T, w->gp[g], w->in, r0, r1);
+                for (int t = 0; t < T; t++)
+                    for (int r = r0; r < r1; r++) {
+                        if (inv_f[t] != 1.0f) Y[t][r] *= inv_f[t];
+                        Y[t][r] = sigm(Y[t][r]);
+                    }
             }
             SYNC(IKP_ROUTER);
             GATHER(IKP_ROUTER, GA_RLOG, OFF(rlog), nlo, nhi, T, m->NE);
@@ -764,14 +810,14 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                     float best[IK_MAX_TOPK];
                     for (int k = 0; k < K; k++) { sel[t][k] = -1; best[k] = -INFINITY; }
                     for (int e = 0; e < m->NE; e++) {
-                        const float v = sigm(rl[e]) + (pb ? pb[e] : 0.0f);
+                        const float v = rl[e] + (pb ? pb[e] : 0.0f);
                         if (v <= best[K - 1]) continue;
                         int k = K - 1;
                         while (k > 0 && v > best[k - 1]) { best[k] = best[k - 1]; sel[t][k] = sel[t][k - 1]; k--; }
                         best[k] = v; sel[t][k] = e;
                     }
                     float wsum = 0.0f;
-                    for (int k = 0; k < K; k++) { wsel[t][k] = sigm(rl[sel[t][k]]); wsum += wsel[t][k]; }
+                    for (int k = 0; k < K; k++) { wsel[t][k] = rl[sel[t][k]]; wsum += wsel[t][k]; }
                     wsum += 1e-20f;
                     for (int k = 0; k < K; k++) wsel[t][k] = wsel[t][k] / wsum * m->wscale;
                     for (int k = 0; k < K; k++) {
