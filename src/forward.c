@@ -299,6 +299,15 @@ static inline long claim(IkFlag *c, uint64_t cb)
     return (long)(__atomic_fetch_add(&c->v, 1, __ATOMIC_RELAXED) - cb);
 }
 
+/* Tasks of weight w after weight base, out of wsum split over n threads: the first of the
+ * cnt tasks whose start falls in thread r's share (r = n: cnt) */
+static inline long wfirst(long wsum, long base, long w, int n, int r, long cnt)
+{
+    const long num = wsum * r - base * n, den = w * n;
+    const long i = num <= 0 ? 0 : (num + den - 1) / den;
+    return i < cnt ? i : cnt;
+}
+
 void ik_run_jobs(const Job *j, int n, int T, const Me *me)
 {
     const int g = me->g;
@@ -588,8 +597,16 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
             {
                 const float ksc = 1.0f / sqrtf((float)D);
                 const float *rbias = P(l->rel_bias), *qc = P(l->q_clip), *rc = P(l->rel_clip);
-                const long ntask = (long)nkg * off[T];
-                for (long x = ntask * me.r / me.n; x < ntask * (me.r + 1) / me.n; x++) {
+                /* a task costs about the number of group q heads its kv head serves */
+                long wsum = 0, wkv[IK_MAXG * 8];
+                for (int kl = 0; kl < nkg; kl++) {
+                    const int kh = kv0 + kl, ha = kh * gq > m->h0[g] ? kh * gq : m->h0[g];
+                    wkv[kl] = ((kh + 1) * gq < m->h1[g] ? (kh + 1) * gq : m->h1[g]) - ha;
+                    wsum += wkv[kl] * off[T];
+                }
+                for (long kq = 0, wb = 0; kq < nkg; wb += wkv[kq] * off[T], kq++)
+                for (long x = kq * off[T] + wfirst(wsum, wb, wkv[kq], me.n, me.r, off[T]),
+                          xe = kq * off[T] + wfirst(wsum, wb, wkv[kq], me.n, me.r + 1, off[T]); x < xe; x++) {
                     const int kl = (int)(x / off[T]);
                     const long rem = x % off[T];
                     int t = 0;

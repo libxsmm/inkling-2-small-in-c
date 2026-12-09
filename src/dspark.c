@@ -495,23 +495,21 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                     float *x = b->x + (size_t)t * E + c * CH;
                     if (t == 0) ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)anchor * m->embd.rb + (size_t)c * (m->embd.rb / nch), x, CH);
                     else memcpy(x, d->mask_embd + (size_t)(t - 1) * E + c * CH, sizeof(float) * CH);
-                    b->st[(size_t)t * nch + c] = dotf(x, x, CH);
+                    b->st[((size_t)IK_MAXT + t) * nch + c] = dotf(x, x, CH);
                 }
         DSYNC();
+        /* the anchor's tok_norm; every token's |x|^2 for layer 0's input norm */
         for (int c = 0; c < nch; c++)
             if (own(c, nch, &me)) {
-                const float iv = 1.0f / sqrtf(red(b->st, 0, nch) / (float)E + d->eps);
+                const float iv = 1.0f / sqrtf(red(b->st + (size_t)IK_MAXT * nch, 0, nch) / (float)E + d->eps);
                 float *x = b->x + c * CH;
                 for (int i = 0; i < CH; i++) x[i] = x[i] * iv * d->tok_norm[c * CH + i];
+                for (int t = 0; t < T; t++) b->st[(size_t)t * nch + c] = dotf(b->x + (size_t)t * E + c * CH, b->x + (size_t)t * E + c * CH, CH);
             }
         DSYNC();
         for (int il = 0; il < d->L; il++) {
             const DLayer *l = &d->ly[il];
-            /* attention input norm, int8 copy */
-            for (int c = 0; c < nch; c++)
-                if (own(c, nch, &me))
-                    for (int t = 0; t < T; t++) b->st[(size_t)t * nch + c] = dotf(b->x + (size_t)t * E + c * CH, b->x + (size_t)t * E + c * CH, CH);
-            DSYNC();
+            /* attention input norm (statistics from the pass that finished x), int8 copy */
             for (int c = 0; c < nch; c++)
                 if (own(c, nch, &me))
                     for (int t = 0; t < T; t++) {
@@ -696,14 +694,11 @@ int ik_draft_propose(IkDraft *d, int anchor, int pos0, int nd, int *out)
                         float *x = b->x + (size_t)t * E + c * CH;
                         const float *y = b->y + (size_t)t * E + c * CH;
                         for (int i = 0; i < CH; i++) x[i] += y[i];
+                        b->st[(size_t)t * nch + c] = dotf(x, x, CH);
                     }
             DSYNC();
         }
         /* output norm of the draft slots 1..nd; base logits through the target's lm_head */
-        for (int c = 0; c < nch; c++)
-            if (own(c, nch, &me))
-                for (int t = 1; t < T; t++) b->st[(size_t)t * nch + c] = dotf(b->x + (size_t)t * E + c * CH, b->x + (size_t)t * E + c * CH, CH);
-        DSYNC();
         for (int c = 0; c < nch; c++)
             if (own(c, nch, &me))
                 for (int t = 1; t < T; t++) {
