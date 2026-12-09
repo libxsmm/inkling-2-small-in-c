@@ -544,6 +544,23 @@ void ik_rows(int t, float *y, const float *x, const void *W, int in, int o0, int
 }
 
 /* ------------------------------------------------------------ int8 activations */
+void ik_quant_q80(const float *x, void *dst, int64_t n)
+{
+    BQ80 *b = (BQ80 *)dst;
+    for (int64_t i = 0; i < n / 32; i++) {
+        const float *xb = x + i * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(xb[j]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+#if defined(__F16C__)
+        b[i].d = _cvtss_sh(d, 0);
+#else
+        b[i].d = 0;
+#endif
+        for (int j = 0; j < 32; j++) b[i].qs[j] = (int8_t)lrintf(xb[j] * id);
+    }
+}
+
 void ik_quant_x(int8_t *xq, float *dx, const float *x, int n)
 {
     for (int b = 0; b < n / IK_QK; b++) {

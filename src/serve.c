@@ -7,11 +7,15 @@
  *   DECODE    i32 ids[n], u8 want[n] -> i32 status, i32 min_pos, then n_out * vocab floats
  *   TRUNCATE  pos0 -> i32 status (0 ok), i32 cached, i32 min_pos
  *   RESET     -> i32 status
- * One sequence, appended in order. The short-conv histories are not positional, so the
- * state is checkpointed after every multi-token batch (a prompt end: where a chat's next,
- * re-rendered prompt diverges); truncating into the middle restores the latest checkpoint
- * at or before the cut and replays the tokens up to it. The sliding-window KV caches keep
- * --serve-ctx slots, so every position since a checkpoint is still there. */
+ * One sequence, appended in order. All state is positional, so stepping back up to IK_MAXT
+ * positions is free; further back restores the latest checkpoint (taken after every multi-token
+ * batch, a prompt end) at or before the cut and replays to it.
+ *
+ * With a DSpark draft (the Kimi K3 serve path): a one-token decode at the end drafts a block
+ * and verifies it in the same sweep; the accepted tokens' logits are held, and a following
+ * decode of exactly that token at that position is answered from them without a forward. The
+ * client's sampler stays in charge: any other request first rewinds the engine to what the
+ * client has seen, so the output is the plain decode's. */
 #define _GNU_SOURCE
 
 #include <errno.h>
@@ -23,6 +27,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "dspark.h"
+#include "gq.h"
 #include "ink2.h"
 #include "team.h"
 
@@ -46,7 +52,11 @@ static int io(int fd, void *p, size_t n, int wr)
 typedef struct {
     const IkModel *m;
     IkState *st;
-    int *ids;                            /* token at every cached position */
+    IkDraft *dr;
+    const int *tapl;
+    int ntapl;
+    float *taps, *tmp;                   /* [IK_MAXT][ntapl + 1][E]; [IK_MAXT][nvp] */
+    int *ids;                            /* token at every computed position */
     int nsnap, ring0;                    /* checkpoints in slots ring0 .. ring0 + nsnap - 1 (mod IK_SNAPS) */
     int snap_pos[IK_SNAPS];
     long n_replay;
@@ -60,43 +70,44 @@ static void clear(Srv *v)
     v->nsnap = 0;
 }
 
-static int min_pos(const Srv *v)
+static int min_pos(const Srv *v, int vis)
 {
-    const int vis = ik_state_pos(v->st);
     int m = vis > 0 ? vis - 1 : 0;
     if (v->nsnap > 0 && v->snap_pos[slot_of(v, 0)] < m) m = v->snap_pos[slot_of(v, 0)];
     return m;
 }
 
-/* forward ids[p0 .. p0 + n) from the current position; rows gets the wanted logits */
+/* forward ids[p0 .. p0 + n) from the current position in sweeps of IK_MAXT, feeding the draft
+ * its context; rows gets the wanted tokens' logits (nv each) */
 static int feed(Srv *v, int n, const uint8_t *want, float *rows)
 {
+    const IkModel *m = v->m;
     const int p0 = ik_state_pos(v->st);
     size_t k = 0;
-    for (int i = 0; i < n; i++) {
-        const int w = want ? want[i] : 0;
-        const float *lg = ik_forward(v->m, v->st, v->ids[p0 + i], w);
-        if (w) {
-            if (!lg) return -1;
-            memcpy(rows + k * v->m->nv, lg, sizeof(float) * (size_t)v->m->nv);
-            k++;
-        } else if (ik_state_pos(v->st) != p0 + i + 1) {
-            return -1;
-        }
+    for (int i = 0; i < n; i += IK_MAXT) {
+        const int T = n - i < IK_MAXT ? n - i : IK_MAXT;
+        float *lr[IK_MAXT];
+        for (int t = 0; t < T; t++) lr[t] = want && want[i + t] ? v->tmp + (size_t)t * m->nvp : NULL;
+        if (ik_forward_n(m, v->st, v->ids + p0 + i, T, lr, v->dr ? v->taps : NULL, v->tapl, v->ntapl) != 0) return -1;
+        if (v->dr && ik_draft_context(v->dr, v->taps, T, p0 + i) != 0) return -1;
+        for (int t = 0; t < T; t++)
+            if (lr[t]) memcpy(rows + (k++) * m->nv, lr[t], sizeof(float) * (size_t)m->nv);
     }
     return 0;
 }
 
-/* back to position p < current: restore the latest checkpoint at or before p, replay.
- * 1 if no checkpoint reaches (state untouched), -5 if the replay failed (state cleared). */
+/* back to position p < current: free within IK_MAXT positions; else restore the latest
+ * checkpoint at or before p and replay. 1 if nothing reaches (state untouched), -5 if the
+ * replay failed (state cleared). */
 static int rewind_to(Srv *v, int p)
 {
+    const int cur = ik_state_pos(v->st);
+    if (p >= cur) return 0;
     if (p <= 0) { clear(v); return 0; }
-    int k = v->nsnap - 1;
-    while (k >= 0 && v->snap_pos[slot_of(v, k)] > p) k--;
-    if (k < 0) return 1;
-    v->nsnap = k + 1;
-    ik_state_restore(v->st, slot_of(v, k));
+    while (v->nsnap > 0 && v->snap_pos[slot_of(v, v->nsnap - 1)] > p) v->nsnap--;
+    if (cur - p <= IK_MAXT) { ik_state_set_pos(v->st, p); return 0; }
+    if (v->nsnap == 0) return 1;
+    ik_state_restore(v->st, slot_of(v, v->nsnap - 1));
     const int n = p - ik_state_pos(v->st);
     if (n > 0) {
         if (feed(v, n, NULL, NULL) != 0) { clear(v); return -5; }
@@ -114,13 +125,31 @@ static void checkpoint(Srv *v)
     v->nsnap++;
 }
 
-int ik_serve(const IkModel *m, IkState *st, const char *path)
+static int argmax(const float *x, int n)
+{
+    int b = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+int ik_serve(const IkModel *m, IkState *st, const char *path, IkDraft *dr, int spec_n)
 {
     Srv v;
     memset(&v, 0, sizeof v);
     v.m = m;
     v.st = st;
     const int ctx = ik_state_ctx(st);
+    if (getenv("INK_SERVE_SPEC") && atoi(getenv("INK_SERVE_SPEC")) == 0) spec_n = 0;
+    if (dr) {
+        v.dr = dr;
+        v.ntapl = ik_draft_taps(dr, &v.tapl);
+        v.taps = (float *)malloc(sizeof(float) * (size_t)IK_MAXT * (v.ntapl + 1) * m->E);
+        if (spec_n > ik_draft_block(dr) - 1) spec_n = ik_draft_block(dr) - 1;
+        if (spec_n > IK_MAXT - 1) spec_n = IK_MAXT - 1;
+    } else {
+        spec_n = 0;
+    }
+    v.tmp = (float *)malloc(sizeof(float) * (size_t)IK_MAXT * m->nvp);
     v.ids = (int *)malloc(sizeof(int) * (size_t)ctx);
     int *rid = (int *)malloc(sizeof(int) * (size_t)ctx);
     uint8_t *want = (uint8_t *)malloc((size_t)ctx);
@@ -137,11 +166,15 @@ int ik_serve(const IkModel *m, IkState *st, const char *path)
         fprintf(stderr, "serve: cannot listen on %s: %s\n", path, strerror(errno));
         return 1;
     }
-    printf("serving on %s: %d positions, vocab %d, %d checkpoints\n", path, ctx, m->nv, IK_SNAPS);
+    printf("serving on %s: %d positions, vocab %d, %d checkpoints", path, ctx, m->nv, IK_SNAPS);
+    if (spec_n) printf(", DSpark drafts %d per block", spec_n);
+    printf("\n");
     fflush(stdout);
-    int cfd = -1;
-    long n_req = 0, n_tok = 0;
-    double t_busy = 0, t_batch = 0;
+    int cfd = -1, vis = 0;               /* vis: positions the client has seen; drafts may lie beyond */
+    const float *la = NULL;              /* la[j]: logits after position la_base + j */
+    int la_base = 0;
+    long n_req = 0, n_tok = 0, n_spec = 0, n_acc = 0, n_hit = 0;
+    double t_busy = 0, t_batch = 0, t_verify = 0;
     for (;;) {
         uint32_t hdr[4];
         while (cfd < 0) {
@@ -151,8 +184,17 @@ int ik_serve(const IkModel *m, IkState *st, const char *path)
         if (io(cfd, hdr, sizeof hdr, 0) != 0) {
             close(cfd);
             cfd = -1;
-            printf("serve: client gone after %ld requests, %ld tokens (%ld replayed), %.1f s busy, batches %.1f s\n",
+            printf("serve: client gone after %ld requests, %ld tokens (%ld replayed), %.1f s busy, batches %.1f s",
                    n_req, n_tok, v.n_replay, t_busy, t_batch);
+            if (n_spec) {
+                long bl, dd;
+                double tc, td;
+                ik_draft_stats(dr, &bl, &dd, &tc, &td);
+                printf("; DSpark %ld blocks, %.2f accepted/block, %ld answered from drafts, draft %.2f ms/block, "
+                       "verify+context %.2f ms/block", n_spec, (double)n_acc / n_spec, n_hit, 1e3 * td / bl,
+                       1e3 * t_verify / n_spec);
+            }
+            printf("\n");
             fflush(stdout);
             if (getenv("INK_SERVE_ONCE")) break;
             continue;
@@ -160,18 +202,23 @@ int ik_serve(const IkModel *m, IkState *st, const char *path)
         const uint32_t op = hdr[0], n = hdr[1], n_out = hdr[3];
         const int32_t pos0 = (int32_t)hdr[2];
         const double t0 = ik_now();
-        int vis = ik_state_pos(st);
         if (op == OP_INFO) {
-            const int32_t r[5] = { m->nv, ctx, m->E, vis, min_pos(&v) };
+            const int32_t r[5] = { m->nv, ctx, m->E, vis, min_pos(&v, vis) };
             io(cfd, (void *)r, sizeof r, 1);
         } else if (op == OP_RESET || (op == OP_TRUNCATE && pos0 <= 0)) {
             clear(&v);
+            vis = 0;
+            la = NULL;
             const int32_t r[3] = { 0, 0, 0 };
             io(cfd, (void *)r, op == OP_RESET ? 4 : 12, 1);
         } else if (op == OP_TRUNCATE) {
             int32_t status = 0;
-            if (pos0 < vis) status = rewind_to(&v, pos0);
-            const int32_t r[3] = { status, ik_state_pos(st), min_pos(&v) };
+            if (pos0 < vis) {
+                la = NULL;
+                status = rewind_to(&v, pos0);
+                vis = status == 0 ? pos0 : status < 0 ? 0 : vis;
+            }
+            const int32_t r[3] = { status, vis, min_pos(&v, vis) };
             io(cfd, (void *)r, sizeof r, 1);
         } else if (op == OP_DECODE) {
             if (n == 0 || n > (uint32_t)ctx || io(cfd, rid, (size_t)n * 4, 0) || io(cfd, want, n, 0)) {
@@ -186,28 +233,73 @@ int ik_serve(const IkModel *m, IkState *st, const char *path)
             }
             if (nw != n_out) status = -4;
             if (pos0 < 0 || pos0 + (int)n > ctx) status = -3;
-            if (status == 0) {
-                if (pos0 == 0 && vis > 0) { clear(&v); vis = 0; }   /* a fresh prompt */
-                if (pos0 < vis) status = rewind_to(&v, pos0) == 0 ? 0 : -2;
-                else if (pos0 != vis) status = -2;
+            if (status == 0 && pos0 == 0 && vis > 0) { clear(&v); vis = 0; la = NULL; }   /* a fresh prompt */
+            if (status == 0 && pos0 > vis) status = -2;
+            if ((size_t)(n_out ? n_out : 1) * m->nv > rows_cap) {
+                free(rows);
+                rows_cap = (size_t)(n_out > (uint32_t)IK_MAXT ? n_out : IK_MAXT) * m->nv;
+                rows = (float *)malloc(rows_cap * sizeof(float));
+                la = NULL;
             }
-            if (status == 0) {
+            const float *out = rows;
+            const int cur = ik_state_pos(st);
+            if (status == 0 && n == 1 && n_out == 1 && pos0 == vis && vis < cur && la && vis >= la_base &&
+                rid[0] == v.ids[vis]) {
+                out = la + (size_t)(vis - la_base) * m->nv;      /* drafted and verified */
+                vis++;
+                n_hit++;
+            } else if (status == 0) {
+                la = NULL;
+                if (pos0 < cur) {
+                    const int rs = rewind_to(&v, pos0);
+                    if (rs != 0) { status = rs < 0 ? -5 : -2; if (rs < 0) vis = 0; }
+                }
+                vis = status == 0 ? pos0 : vis;
+            }
+            int handled = status != 0 || out != rows;
+            if (!handled && spec_n > 0 && n == 1 && n_out == 1 && pos0 + spec_n + 1 <= ctx) {
+                int d[IK_MAXT];
+                const double tv = ik_now();
+                const int nd = ik_draft_propose(dr, rid[0], pos0, spec_n, d);
+                if (nd > 0) {
+                    int tt[IK_MAXT];
+                    float *lr[IK_MAXT];
+                    tt[0] = rid[0];
+                    for (int t = 0; t < nd; t++) tt[t + 1] = d[t];
+                    for (int t = 0; t <= nd; t++) lr[t] = v.tmp + (size_t)t * m->nvp;
+                    memcpy(v.ids + pos0, tt, sizeof(int) * (size_t)(nd + 1));
+                    if (ik_forward_n(m, st, tt, nd + 1, lr, v.taps, v.tapl, v.ntapl) != 0) status = -5;
+                    int acc = 0;
+                    while (status == 0 && acc < nd && argmax(lr[acc], m->nv) == d[acc]) acc++;
+                    if (status == 0) {
+                        ik_state_set_pos(st, pos0 + acc + 1);
+                        if (ik_draft_context(dr, v.taps, acc + 1, pos0) != 0) status = -5;
+                        for (int t = 0; t <= acc; t++) memcpy(rows + (size_t)t * m->nv, lr[t], sizeof(float) * (size_t)m->nv);
+                    }
+                    if (status != 0) { clear(&v); vis = 0; }
+                    else {
+                        la = rows + m->nv;
+                        la_base = pos0 + 1;
+                        vis = pos0 + 1;
+                        n_spec++; n_acc += acc;
+                    }
+                    t_verify += ik_now() - tv;
+                    handled = 1;
+                }
+            }
+            if (!handled) {
                 memcpy(v.ids + pos0, rid, (size_t)n * sizeof(int));
-                if ((size_t)n_out * m->nv > rows_cap) {
-                    free(rows);
-                    rows_cap = (size_t)(n_out ? n_out : 1) * m->nv;
-                    rows = (float *)malloc(rows_cap * sizeof(float));
-                }
                 const double tb = ik_now();
-                if (feed(&v, (int)n, want, rows) != 0) { clear(&v); status = -5; }
+                if (feed(&v, (int)n, want, rows) != 0) { clear(&v); vis = 0; status = -5; }
                 else {
+                    vis = pos0 + (int)n;
                     if (n > 1) { checkpoint(&v); t_batch += ik_now() - tb; }
-                    n_tok += n;
                 }
             }
-            const int32_t r[2] = { status, min_pos(&v) };
+            if (status == 0) n_tok += n;
+            const int32_t r[2] = { status, min_pos(&v, vis) };
             if (io(cfd, (void *)r, sizeof r, 1) == 0 && status == 0)
-                io(cfd, rows, (size_t)n_out * m->nv * sizeof(float), 1);
+                io(cfd, (void *)out, (size_t)n_out * m->nv * sizeof(float), 1);
         } else {
             fprintf(stderr, "serve: unknown op %u\n", op);
             close(cfd); cfd = -1;

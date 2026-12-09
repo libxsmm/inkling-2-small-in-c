@@ -28,6 +28,7 @@
 
 #include "gq.h"
 #include "ink2.h"
+#include "par.h"
 #include "team.h"
 
 #if defined(__AVX512F__)
@@ -43,7 +44,6 @@ const char *const ik_prof_name[IKP_N] = {
     "moe out+conv", "lm_head"
 };
 
-#define CH 256
 #define ACK 256          /* most attention chunks per head and position */
 #define IK_MAXGQ 8       /* q heads per kv head */
 #define NR 16            /* positional ring slots: >= NC - 1 + IK_MAXT, so IK_MAXT positions rewind for free */
@@ -69,7 +69,6 @@ typedef struct {
     TOKF(DECLS) TOKQ(DECLS)
 } TokStride;
 
-typedef struct { uint64_t v; char pad[56]; } Flag;
 
 struct IkState {
     int ctx, pos, slack;
@@ -82,7 +81,7 @@ struct IkState {
     size_t nhist, nring;                 /* floats of the ring state per group */
     float *snap[IK_SNAPS][IK_MAXG];
     int snap_pos[IK_SNAPS];
-    Flag flag[NGATH][IK_MAXG] __attribute__((aligned(64)));
+    IkFlag flag[NGATH][IK_MAXG] __attribute__((aligned(64)));
 };
 
 static GBuf tview(const IkState *s, int g, int t)
@@ -213,8 +212,7 @@ void ik_state_free(IkState *s)
 }
 
 /* ------------------------------------------------------------------ helpers */
-/* deterministic dot: the GEMV lane scheme, n % 64 == 0 */
-static float dotf(const float *a, const float *b, int n)
+float ik_dotf(const float *a, const float *b, int n)
 {
 #if defined(__AVX512F__)
     if (n % 64 == 0) {
@@ -234,22 +232,12 @@ static float dotf(const float *a, const float *b, int n)
     return acc;
 }
 
+#define dotf ik_dotf
+
 static inline float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-/* team position of the calling thread */
-typedef struct { int g, r, n; } Me;
-
-/* INK_SYNC_OFF=1: timing experiment only (wrong results): no group barriers, no gathers */
-static int sync_off;
-static inline void gsync(const Me *me) { if (!sync_off) ik_group_barrier(me->g, me->r, me->n); }
-static inline int own(int c, int nch, const Me *me) { return (int)((long)c * me->n / nch) == me->r; }
-
-static inline float red(const float *st, int s, int nch)
-{
-    float a = 0.0f;
-    for (int c = 0; c < nch; c++) a += st[(size_t)s * nch + c];
-    return a;
-}
+int ik_sync_off;
+#define sync_off ik_sync_off
 
 /* partials of what the next depth mix needs: |cur|^2, q_j.bnorm_t and q_j.cur */
 static void stats_chunk(GBuf *b, int E, int nch, int c, const float *q, int nq, int nb)
@@ -299,18 +287,9 @@ static float mix_chunk(GBuf *b, int E, int nch, int c, const float *q, int nq, i
     return inv_c;
 }
 
-/* GEMV jobs over the group's slices for T tokens: thread r of the group computes the rows
- * whose first byte lies in its share of the slices' bytes, each row read once for all T;
- * token t's outputs land at Y[t][lo + local row], times sc[t] (sc NULL: 1). */
-typedef struct {
-    const IkMat *w; int e;
-    const float *const *X; const int8_t *const *XQ; const float *const *XD;   /* XQ NULL: fp32 X */
-    float *const *Y; const float *sc;
-} Job;
-
 static int act_q8 = -1, trunk_q8;
 
-static void run_jobs(const Job *j, int n, int T, const Me *me)
+void ik_run_jobs(const Job *j, int n, int T, const Me *me)
 {
     const int g = me->g;
     size_t total = 0;
@@ -340,15 +319,12 @@ static void run_jobs(const Job *j, int n, int T, const Me *me)
     }
 }
 
-/* Gather kind k: this group's slice of every segment is complete (callers gsync first);
- * publish it, then pull the other groups' slices of buf (nseg segments [lo + j*stride,
- * hi + j*stride)) from their replicas into ours, and gsync. */
-static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi, int nseg, int stride,
-                   uint64_t seq, const Me *me)
+void ik_gather(IkFlag *flag, float *const *buf, const int *lo, const int *hi, int nseg, int stride,
+               uint64_t seq, const Me *me)
 {
     const int G = ik_g.ng, g = me->g;
     if (G == 1 || sync_off) return;
-    if (me->r == 0) __atomic_store_n(&s->flag[k][g].v, seq, __ATOMIC_RELEASE);
+    if (me->r == 0) __atomic_store_n(&flag[g].v, seq, __ATOMIC_RELEASE);
     long tot = 0;
     for (int h = 0; h < G; h++) if (h != g) tot += (long)(hi[h] - lo[h]) * nseg;
     const long a = tot * me->r / me->n, bnd = tot * (me->r + 1) / me->n;
@@ -357,9 +333,9 @@ static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi,
         if (h == g) continue;
         const long n = (long)(hi[h] - lo[h]) * nseg;
         if (base + n > a) {
-            while ((int64_t)(__atomic_load_n(&s->flag[k][h].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
-            const float *src = *(float *const *)((const char *)&s->gb[h] + boff);
-            float *d = *(float *const *)((const char *)&s->gb[g] + boff);
+            while ((int64_t)(__atomic_load_n(&flag[h].v, __ATOMIC_ACQUIRE) - seq) < 0) __builtin_ia32_pause();
+            const float *src = buf[h];
+            float *d = buf[g];
             const long x0 = a > base ? a - base : 0, x1 = bnd < base + n ? bnd - base : n;
             const int len = hi[h] - lo[h];
             for (long x = x0; x < x1;) {
@@ -372,6 +348,15 @@ static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi,
         base += n;
     }
     gsync(me);
+}
+
+/* the target's gathers: kind k of a GBuf field (boff), all groups' replicas */
+static void gather(IkState *s, int k, size_t boff, const int *lo, const int *hi, int nseg, int stride,
+                   uint64_t seq, const Me *me)
+{
+    float *buf[IK_MAXG];
+    for (int h = 0; h < ik_g.ng; h++) buf[h] = *(float *const *)((const char *)&s->gb[h] + boff);
+    ik_gather(s->flag[k], buf, lo, hi, nseg, stride, seq, me);
 }
 
 static inline void clip_vec(float *x, int n, float t)
@@ -552,7 +537,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                     { &l->wrel, 0, X[0], XQ(l->wrel, 0), DQ[0], Y[4], inv[0] }, { &l->wsink, 0, X[0], XQ(l->wsink, 0), DQ[0], Y[5], inv[0] },
                     { &l->wkcp, 0, X[1], XQ(l->wkcp, jk), DQ[jk], Y[6], inv[jk] }, { &l->wvcp, 0, X[2], XQ(l->wvcp, jv), DQ[jv], Y[7], inv[jv] } };
 #undef XQ
-                run_jobs(jb, l->swa ? 6 : 8, T, &me);
+                ik_run_jobs(jb, l->swa ? 6 : 8, T, &me);
             }
             SYNC(IKP_PROJ);
             /* ---- attention of this group's q heads in tasks (kv head, token, chunk of positions)
@@ -683,7 +668,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 float *Y[IK_MAXT];
                 for (int t = 0; t < T; t++) { X[t] = bt[t].att; Y[t] = bt[t].o; }
                 Job jb[1] = { { &l->wo, 0, X, NULL, NULL, Y, NULL } };
-                run_jobs(jb, 1, T, &me);
+                ik_run_jobs(jb, 1, T, &me);
             }
             SYNC(IKP_WO);
             GATHER(IKP_WO, GA_O, OFF(o), elo, ehi, T, E);
@@ -728,7 +713,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 float *Y[IK_MAXT];
                 for (int t = 0; t < T; t++) { X[t] = bt[t].h; Y[t] = bt[t].rlog; }
                 Job jb[1] = { { &l->router, 0, X, NULL, NULL, Y, inv_f } };
-                run_jobs(jb, 1, T, &me);
+                ik_run_jobs(jb, 1, T, &me);
             }
             SYNC(IKP_ROUTER);
             GATHER(IKP_ROUTER, GA_RLOG, OFF(rlog), nlo, nhi, T, m->NE);
@@ -894,7 +879,7 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                     X[i] = v->h; XQ8[i] = v->xq8; DX[i] = v->dxq; Y[i] = lrow[wt[i]]; sc[i] = inv_o[wt[i]];
                 }
                 Job jb[1] = { { &m->out, 0, X, trunk_q8 && ik_have_q8(m->out.type) ? XQ8 : NULL, DX, Y, sc } };
-                run_jobs(jb, 1, nw, &me);
+                ik_run_jobs(jb, 1, nw, &me);
                 SYNC(IKP_HEAD);
                 if (m->cap > 0) {
                     const int v0 = m->out.lo[g], v1 = m->out.hi[g] < m->nv ? m->out.hi[g] : m->nv;

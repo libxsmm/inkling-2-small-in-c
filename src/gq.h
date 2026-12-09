@@ -60,6 +60,9 @@ void ik_rows(int t, float *y, const float *x, const void *W, int in, int o0, int
 #define IK_MAXT 8
 void ik_rows_P(int t, float *const *Y, const float *const *X, int T, const void *W, int in, int o0, int o1);
 
+/* fp32 to Q8_0 (n % 32 == 0): per 32 weights d = amax / 127 (fp16), q = round(x / d) */
+void ik_quant_q80(const float *x, void *dst, int64_t n);
+
 /* int8 activations (INK_ACT_Q8): xq[n] and one scale per 256 (dx[n/256]), n % 256 == 0.
  * Faster integer kernels, deterministic, NOT bit-identical to the fp32 ones. */
 void ik_quant_x(int8_t *xq, float *dx, const float *x, int n);

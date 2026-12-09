@@ -96,7 +96,10 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
 void ik_state_set_pos(IkState *s, int pos);
 
 /* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c) */
-int ik_serve(const IkModel *m, IkState *s, const char *path);
+/* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c); with a
+ * DSpark draft (or NULL), single-token decodes draft spec_n tokens and verify them in one sweep */
+struct IkDraft;
+int ik_serve(const IkModel *m, IkState *s, const char *path, struct IkDraft *dr, int spec_n);
 
 /* INK_PROF=1: per thread and phase, work and barrier-wait seconds */
 enum { IKP_EMBED, IKP_MIX, IKP_PROJ, IKP_QKV, IKP_ATTN, IKP_WO, IKP_OUT, IKP_FMIX, IKP_ROUTER, IKP_TOPK,

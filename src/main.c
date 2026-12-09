@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dspark.h"
 #include "gq.h"
 #include "ink2.h"
 #include "team.h"
@@ -60,8 +61,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s MODEL.gguf (--ids 1,2,3 [--gen N] [--ctx N] [--all OUT] [--logits OUT] | --serve SOCKET [--serve-ctx N])\n", argv[0]);
         return 2;
     }
-    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *serve = NULL;
-    int gen = 8, ctx = 4096, serve_ctx = 8192;
+    const char *path = argv[1], *ids = NULL, *all = NULL, *lgo = NULL, *serve = NULL, *dsp = NULL;
+    int gen = 8, ctx = 4096, serve_ctx = 8192, dsp_n = 3;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--ids")) ids = argv[i + 1];
         else if (!strcmp(argv[i], "--gen")) gen = atoi(argv[i + 1]);
@@ -70,6 +71,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--logits")) lgo = argv[i + 1];
         else if (!strcmp(argv[i], "--serve")) serve = argv[i + 1];
         else if (!strcmp(argv[i], "--serve-ctx")) serve_ctx = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--dspark")) dsp = argv[i + 1];
+        else if (!strcmp(argv[i], "--dspark-n")) dsp_n = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (serve) {
@@ -80,7 +83,9 @@ int main(int argc, char **argv)
         /* full-length sliding-window caches: a rewind may reach back to any checkpoint */
         IkState *s = ik_state_new_slack(&m, serve_ctx, serve_ctx);
         if (!s) return 1;
-        return ik_serve(&m, s, serve);
+        IkDraft *dr = dsp ? ik_draft_open(&m, dsp, serve_ctx) : NULL;
+        if (dsp && !dr) return 1;
+        return ik_serve(&m, s, serve, dr, dsp_n);
     }
     if (!ids) { fprintf(stderr, "--ids or --serve is required\n"); return 2; }
     int np = 0, *tok = (int *)malloc(sizeof(int) * (strlen(ids) + 1));
@@ -96,7 +101,19 @@ int main(int argc, char **argv)
     const double t1 = ik_now();
     printf("load %.1f s, %d threads\n", t1 - t0, omp_get_max_threads());
     if (np + gen > ctx) ctx = np + gen;
+    if (dsp) ctx += IK_MAXT;
     IkState *s = ik_state_new(&m, ctx);
+    IkDraft *dr = NULL;
+    const int *tapl = NULL;
+    int ntapl = 0;
+    if (dsp) {
+        if (!(dr = ik_draft_open(&m, dsp, ctx))) return 1;
+        ntapl = ik_draft_taps(dr, &tapl);
+        if (dsp_n < 1) dsp_n = 1;
+        if (dsp_n > ik_draft_block(dr) - 1) dsp_n = ik_draft_block(dr) - 1;
+        if (dsp_n > IK_MAXT - 1) dsp_n = IK_MAXT - 1;
+    }
+    float *taps = dr ? (float *)malloc(sizeof(float) * (size_t)IK_MAXT * (ntapl + 1) * m.E) : NULL;
     float *alll = all ? (float *)malloc(sizeof(float) * (size_t)np * m.nv) : NULL;
     /* INK_PREFILL_T: prompt tokens per sweep (1..IK_MAXT); bit-identical for any value */
     int pt = getenv("INK_PREFILL_T") ? atoi(getenv("INK_PREFILL_T")) : IK_MAXT;
@@ -110,7 +127,8 @@ int main(int argc, char **argv)
         const int n = np - i < pt ? np - i : pt;
         float *lr[IK_MAXT];
         for (int t = 0; t < n; t++) lr[t] = all || i + t == np - 1 ? rows + (size_t)t * m.nvp : NULL;
-        if (ik_forward_n(&m, s, tok + i, n, lr, NULL, NULL, 0) != 0) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
+        if (ik_forward_n(&m, s, tok + i, n, lr, taps, tapl, ntapl) != 0) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
+        if (dr && ik_draft_context(dr, taps, n, i) != 0) { fprintf(stderr, "draft context failed at %d\n", i); return 1; }
         for (int t = 0; t < n; t++) if (all) memcpy(alll + (size_t)(i + t) * m.nv, lr[t], sizeof(float) * m.nv);
         if (i + n == np) lg = lr[n - 1];
     }
@@ -131,7 +149,44 @@ int main(int argc, char **argv)
     printf("greedy:");
     fflush(stdout);
     double td = 0;
-    for (int stp = 0; stp < gen; stp++) {
+    if (dr) {
+        /* speculative greedy decode: draft from the pending token y at pos, verify [y, d...] in
+         * one sweep, keep the agreeing prefix and the target's next token, feed the draft the
+         * verified positions, rewind the rest (free: positional state) */
+        int y = argmax(lg, m.nv), done = 1, pos = np;
+        long nblk = 0, nacc = 0;
+        printf(" %d", y);
+        const double a = ik_now();
+        while (done < gen) {
+            int dft[IK_MAXT], tt[IK_MAXT];
+            const int nd = ik_draft_propose(dr, y, pos, dsp_n, dft);
+            const int n = nd > 0 ? nd : 0;
+            float *lr[IK_MAXT];
+            tt[0] = y;
+            for (int t = 0; t < n; t++) tt[t + 1] = dft[t];
+            for (int t = 0; t <= n; t++) lr[t] = rows + (size_t)t * m.nvp;
+            if (ik_forward_n(&m, s, tt, n + 1, lr, taps, tapl, ntapl) != 0) { fprintf(stderr, "\nverify failed\n"); return 1; }
+            int acc = 0;
+            while (acc < n && argmax(lr[acc], m.nv) == dft[acc]) acc++;
+            if (ik_draft_context(dr, taps, acc + 1, pos) != 0) { fprintf(stderr, "\ndraft context failed\n"); return 1; }
+            pos += acc + 1;
+            ik_state_set_pos(s, pos);
+            nblk++; nacc += acc;
+            for (int t = 0; t < acc && done < gen; t++, done++) printf(" %d", dft[t]);
+            y = argmax(lr[acc], m.nv);
+            if (done < gen) { printf(" %d", y); done++; }
+            fflush(stdout);
+        }
+        td = ik_now() - a;
+        long bl, dd;
+        double tc, tdr;
+        ik_draft_stats(dr, &bl, &dd, &tc, &tdr);
+        printf("\ndspark: %ld blocks of %d drafts, %.2f accepted/block (%.1f%%), %.2f tokens/sweep, "
+               "draft %.2f ms/block, context %.2f ms/block\n", nblk, dsp_n, (double)nacc / nblk,
+               100.0 * nacc / ((double)nblk * dsp_n), (double)(nacc + nblk) / nblk, 1e3 * tdr / bl, 1e3 * tc / bl);
+        gen = done;
+    }
+    for (int stp = 0; !dr && stp < gen; stp++) {
         const int nx = argmax(lg, m.nv);
         printf(" %d", nx);
         fflush(stdout);
