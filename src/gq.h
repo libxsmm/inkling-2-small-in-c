@@ -55,6 +55,11 @@ void ik_dequant(int t, const void *src, float *dst, int64_t n);
  * in must be a multiple of 64 (and of the type's block). */
 void ik_rows(int t, float *y, const float *x, const void *W, int in, int o0, int o1);
 
+/* T <= IK_MAXT tokens at once: Y[k][o] = W[o] . X[k], each row read once for all tokens; per
+ * token bit-identical to ik_rows (the Kimi K3 *_rows_q8_P scheme) */
+#define IK_MAXT 8
+void ik_rows_P(int t, float *const *Y, const float *const *X, int T, const void *W, int in, int o0, int o1);
+
 /* int8 activations (INK_ACT_Q8): xq[n] and one scale per 256 (dx[n/256]), n % 256 == 0.
  * Faster integer kernels, deterministic, NOT bit-identical to the fp32 ones. */
 void ik_quant_x(int8_t *xq, float *dx, const float *x, int n);
@@ -62,5 +67,7 @@ void ik_quant_x(int8_t *xq, float *dx, const float *x, int n);
 int  ik_have_q8(int t);
 void ik_rows_q8(int t, float *y, const int8_t *xq, const float *dx, const void *W, int in,
                 int o0, int o1);
+void ik_rows_q8_P(int t, float *const *Y, const int8_t *const *XQ, const float *const *DX, int T,
+                  const void *W, int in, int o0, int o1);
 
 #endif /* IK_GQ_H */

@@ -65,6 +65,38 @@ int main(void)
             ik_rows(t, yq, x, W, in, 5, rows);
             bad |= memcmp(y, yq, sizeof(float) * rows) != 0;
             double q8err = 0;
+            /* T tokens per row read: every token bit-identical to its single-token result */
+            float *XT[IK_MAXT], *YT[IK_MAXT], ys[64];
+            for (int k = 0; k < IK_MAXT; k++) {
+                XT[k] = (float *)malloc(sizeof(float) * in);
+                YT[k] = (float *)malloc(sizeof(float) * 64);
+                for (int i = 0; i < in; i++) XT[k][i] = frnd();
+            }
+            for (int T = 1; T <= IK_MAXT; T++) {
+                ik_rows_P(t, YT, (const float *const *)XT, T, W, in, 0, rows);
+                for (int k = 0; k < T; k++) {
+                    ik_rows(t, ys, XT[k], W, in, 0, rows);
+                    bad |= memcmp(ys, YT[k], sizeof(float) * rows) != 0;
+                }
+            }
+            if (ik_have_q8(t)) {
+                int8_t *XQ[IK_MAXT];
+                float *DX[IK_MAXT];
+                for (int k = 0; k < IK_MAXT; k++) {
+                    XQ[k] = (int8_t *)malloc(in);
+                    DX[k] = (float *)malloc(sizeof(float) * 64);
+                    ik_quant_x(XQ[k], DX[k], XT[k], in);
+                }
+                for (int T = 1; T <= IK_MAXT; T++) {
+                    ik_rows_q8_P(t, YT, (const int8_t *const *)XQ, (const float *const *)DX, T, W, in, 0, rows);
+                    for (int k = 0; k < T; k++) {
+                        ik_rows_q8(t, ys, XQ[k], DX[k], W, in, 0, rows);
+                        bad |= memcmp(ys, YT[k], sizeof(float) * rows) != 0;
+                    }
+                }
+                for (int k = 0; k < IK_MAXT; k++) { free(XQ[k]); free(DX[k]); }
+            }
+            for (int k = 0; k < IK_MAXT; k++) { free(XT[k]); free(YT[k]); }
             if (ik_have_q8(t)) {
                 int8_t *xq = (int8_t *)malloc(in);
                 float dx[64];
@@ -76,7 +108,7 @@ int main(void)
                 bad |= q8err > 2e-2;
                 free(xq);
             }
-            printf("%-8s in %5d: fused == dequant+f32 %s%s", ik_type_name(t), in, bad ? "FAIL" : "ok",
+            printf("%-8s in %5d: fused == dequant+f32, T-token == 1-token %s%s", ik_type_name(t), in, bad ? "FAIL" : "ok",
                    ik_have_q8(t) ? "" : "\n");
             if (ik_have_q8(t)) printf(", int8 rel err %.2e\n", q8err);
             fails += bad;
