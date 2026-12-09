@@ -82,6 +82,7 @@ struct IkState {
     float *snap[IK_SNAPS][IK_MAXG];
     int snap_pos[IK_SNAPS];
     IkFlag flag[NGATH][IK_MAXG] __attribute__((aligned(64)));
+    IkFlag cnt[IK_MAXG];                 /* per group: dynamic task claims of the current sweep */
 };
 
 static GBuf tview(const IkState *s, int g, int t)
@@ -289,6 +290,15 @@ static float mix_chunk(GBuf *b, int E, int nch, int c, const float *q, int nq, i
 
 static int act_q8 = -1, trunk_q8;
 
+/* Dynamic tasks within a group: one counter per sweep; a phase of n tasks hands out claims
+ * cb .. cb + n - 1 and every thread stops at its first claim past them, so the next phase
+ * (after a barrier) starts at cb + n + group size. Which thread runs a task never changes
+ * its arithmetic. */
+static inline long claim(IkFlag *c, uint64_t cb)
+{
+    return (long)(__atomic_fetch_add(&c->v, 1, __ATOMIC_RELAXED) - cb);
+}
+
 void ik_run_jobs(const Job *j, int n, int T, const Me *me)
 {
     const int g = me->g;
@@ -368,17 +378,18 @@ static inline void clip_vec(float *x, int n, float t)
 }
 
 /* causal short conv of channels [c0, c1) at position pos (residual included); the inputs of
- * earlier positions come from a ring (slot p % NR, stride floats apart, zero before 0);
- * dyn adds per-head taps; y and x are indexed from c0 */
+ * earlier positions come from bx[p - pb] for p >= pb (the current sweep's tokens; bx NULL:
+ * none), else from a ring (slot p % NR, stride floats apart, zero before 0); dyn adds
+ * per-head taps; y and x are indexed from c0, bx rows by channel */
 static void conv_ring(float *y, const float *x, const float *w, const float *ring, size_t stride, int pos,
-                      const float *dyn, int cph, int NC, int c0, int c1)
+                      const float *const *bx, int pb, const float *dyn, int cph, int NC, int c0, int c1)
 {
     const float sc = 1.0f / sqrtf((float)((dyn ? 2 : 1) * NC + 1));
     float win[16];
     for (int c = c0; c < c1; c++) {
         for (int k = 0; k < NC - 1; k++) {
             const int p = pos - (NC - 1) + k;
-            win[k] = p < 0 ? 0.0f : ring[(size_t)(p % NR) * stride + c];
+            win[k] = p < 0 ? 0.0f : bx && p >= pb ? bx[p - pb][c] : ring[(size_t)(p % NR) * stride + c];
         }
         win[NC - 1] = x[c - c0];
         float acc = 0.0f;
@@ -406,8 +417,8 @@ static void kv_at(const IkModel *m, const IkLayer *l, int g, const GBuf *b, floa
                   int p, int slot, int kh, int kl, int nkvd, float *kcur, float *vcur)
 {
     const int D = m->D, KVD = m->KV * D, NC = m->NC, c0 = kh * D;
-    conv_ring(kcur, b->kr + c0, IK_P(m, g, l->k_conv), ring, 2 * (size_t)KVD, p, l->swa ? NULL : b->kdyn, D, NC, c0, c0 + D);
-    conv_ring(vcur, b->vr + c0, IK_P(m, g, l->v_conv), ring + KVD, 2 * (size_t)KVD, p, l->swa ? NULL : b->vdyn, D, NC, c0, c0 + D);
+    conv_ring(kcur, b->kr + c0, IK_P(m, g, l->k_conv), ring, 2 * (size_t)KVD, p, NULL, 0, l->swa ? NULL : b->kdyn, D, NC, c0, c0 + D);
+    conv_ring(vcur, b->vr + c0, IK_P(m, g, l->v_conv), ring + KVD, 2 * (size_t)KVD, p, NULL, 0, l->swa ? NULL : b->vdyn, D, NC, c0, c0 + D);
     clip_vec(kcur, D, m->qk_clip);
     float ss = 0.0f;
     for (int i = 0; i < D; i++) ss += vcur[i] * vcur[i];
@@ -451,12 +462,15 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         flo[g] = m->layer[0].gate_up.lo[g]; fhi[g] = m->layer[0].gate_up.hi[g];
     }
     const uint64_t seq0 = ++s->step * 256;
+    for (int g = 0; g < G; g++) s->cnt[g].v = 0;
 
 #pragma omp parallel
     {
         const int tid = ik_tid();
         const Me me = { ik_g.grp[tid], ik_g.rank[tid], ik_g.nth[ik_g.grp[tid]] };
         const int g = me.g;
+        IkFlag *cnt = &s->cnt[g];
+        uint64_t cb = 0;
         GBuf bt[IK_MAXT];
         for (int t = 0; t < T; t++) bt[t] = tview(s, g, t);
         const GBuf *b = &bt[0];              /* the token-independent buffers */
@@ -468,22 +482,22 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
         const int kv0 = m->kv0[g], nkg = m->kv1[g] - kv0, nkvd = nkg * D, nhg = m->h1[g] - m->h0[g];
 #define P(p) IK_P(m, g, p)
         /* embedding: own chunks of the row, |x|^2 partials; then the norm and layer 0's stats */
-        for (int c = 0; c < nch; c++)
-            if (own(c, nch, &me))
-                for (int t = 0; t < T; t++) {
-                    ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)tok[t] * m->embd.rb + (size_t)c * (m->embd.rb / nch), bt[t].o + c * CH, CH);
-                    bt[t].stB[c] = dotf(bt[t].o + c * CH, bt[t].o + c * CH, CH);
-                }
+        for (int x = 0; x < T * nch; x++)
+            if (own(x, T * nch, &me)) {
+                const int t = x / nch, c = x % nch;
+                ik_dequant(m->embd.type, m->embd.gp[0] + (size_t)tok[t] * m->embd.rb + (size_t)c * (m->embd.rb / nch), bt[t].o + c * CH, CH);
+                bt[t].stB[c] = dotf(bt[t].o + c * CH, bt[t].o + c * CH, CH);
+            }
         gsync(&me);
-        for (int c = 0; c < nch; c++)
-            if (own(c, nch, &me))
-                for (int t = 0; t < T; t++) {
-                    GBuf *v = &bt[t];
-                    const float inv = 1.0f / sqrtf(red(v->stB, 0, nch) / (float)E + m->eps);
-                    const float *wn = P(m->embd_norm);
-                    for (int i = c * CH; i < (c + 1) * CH; i++) v->cur[i] = v->o[i] * inv * wn[i];
-                    stats_chunk(v, E, nch, c, P(m->layer[0].attn_res_q), m->layer[0].n_attn_q, 0);
-                }
+        for (int x = 0; x < T * nch; x++)
+            if (own(x, T * nch, &me)) {
+                const int t = x / nch, c = x % nch;
+                GBuf *v = &bt[t];
+                const float inv = 1.0f / sqrtf(red(v->stB, 0, nch) / (float)E + m->eps);
+                const float *wn = P(m->embd_norm);
+                for (int i = c * CH; i < (c + 1) * CH; i++) v->cur[i] = v->o[i] * inv * wn[i];
+                stats_chunk(v, E, nch, c, P(m->layer[0].attn_res_q), m->layer[0].n_attn_q, 0);
+            }
         SYNC(IKP_EMBED);
 
         for (int il = 0; il < m->L; il++) {
@@ -491,24 +505,25 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
             float *ring2 = b->ring2 + (size_t)il * NR * 2 * E;
             /* DSpark target features: the layer input (the partial block), from group 0 */
             if (tapi[il] >= 0 && g == 0)
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++)
-                            memcpy(taps + ((size_t)t * ntap + tapi[il]) * E + c * CH, bt[t].cur + c * CH, sizeof(float) * CH);
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        memcpy(taps + ((size_t)t * ntap + tapi[il]) * E + c * CH, bt[t].cur + c * CH, sizeof(float) * CH);
+                    }
             /* ---- attention inputs: depth mix over the blocks with the input norms folded in */
             const int nout = l->swa ? 1 : 3;
             {
                 const float *wn[3] = { P(l->swa ? l->attn_norm : l->q_norm), P(l->k_norm), P(l->v_norm) };
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++) {
-                            GBuf *v = &bt[t];
-                            float *xo[3] = { v->xq, v->xk, v->xv };
-                            inv_c[t] = mix_chunk(v, E, nch, c, P(l->attn_res_q), l->n_attn_q, nb, nout, wn, xo);
-                            if (trunk_q8)
-                                for (int j = 0; j < nout; j++)
-                                    ik_quant_x(v->xq8 + (size_t)j * E + c * CH, v->dxq + (size_t)j * nch + c, xo[j] + c * CH, CH);
-                        }
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        GBuf *v = &bt[t];
+                        float *xo[3] = { v->xq, v->xk, v->xv };
+                        inv_c[t] = mix_chunk(v, E, nch, c, P(l->attn_res_q), l->n_attn_q, nb, nout, wn, xo);
+                        if (trunk_q8)
+                            for (int j = 0; j < nout; j++)
+                                ik_quant_x(v->xq8 + (size_t)j * E + c * CH, v->dxq + (size_t)j * nch + c, xo[j] + c * CH, CH);
+                    }
             }
             SYNC(IKP_MIX);
             const int jk = l->swa ? 0 : 1, jv = l->swa ? 0 : 2;
@@ -676,34 +691,36 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
              * attention mix's 1/rms), else residual add; then the MoE mix's statistics */
             {
                 const int newblk = il % m->bs == 0;
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++) {
-                            GBuf *v = &bt[t];
-                            const int i0 = c * CH;
-                            conv_ring(v->h + i0, v->o + i0, P(l->post_conv), ring2, 2 * (size_t)E, pos + t, NULL, 1, NC, i0, i0 + CH);
-                            memcpy(ring2 + (size_t)((pos + t) % NR) * 2 * E + i0, v->o + i0, sizeof(float) * CH);
-                            float *bk = v->blk + (size_t)nb * E, *bn = v->bnorm + (size_t)nb * E;
-                            for (int i = i0; i < i0 + CH; i++) {
-                                if (newblk) { bk[i] = v->cur[i]; bn[i] = v->cur[i] * inv_c[t]; v->cur[i] = v->h[i]; }
-                                else v->cur[i] += v->h[i];
-                            }
-                            stats_chunk(v, E, nch, c, P(l->ffn_res_q), 1, nb + newblk);
+                const float *bx[IK_MAXT];
+                for (int t = 0; t < T; t++) bx[t] = bt[t].o;
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        GBuf *v = &bt[t];
+                        const int i0 = c * CH;
+                        conv_ring(v->h + i0, v->o + i0, P(l->post_conv), ring2, 2 * (size_t)E, pos + t, bx, pos, NULL, 1, NC, i0, i0 + CH);
+                        memcpy(ring2 + (size_t)((pos + t) % NR) * 2 * E + i0, v->o + i0, sizeof(float) * CH);
+                        float *bk = v->blk + (size_t)nb * E, *bn = v->bnorm + (size_t)nb * E;
+                        for (int i = i0; i < i0 + CH; i++) {
+                            if (newblk) { bk[i] = v->cur[i]; bn[i] = v->cur[i] * inv_c[t]; v->cur[i] = v->h[i]; }
+                            else v->cur[i] += v->h[i];
                         }
+                        stats_chunk(v, E, nch, c, P(l->ffn_res_q), 1, nb + newblk);
+                    }
                 nb += newblk;
             }
             SYNC(IKP_OUT);
             /* ---- MoE input: depth mix with the norm folded in; int8 copy per chunk */
             {
                 const float *wn[1] = { P(l->ffn_norm) };
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++) {
-                            GBuf *v = &bt[t];
-                            float *xo[1] = { v->h };
-                            mix_chunk(v, E, nch, c, P(l->ffn_res_q), 1, nb, 1, wn, xo);
-                            if (act_q8) ik_quant_x(v->xqq + c * CH, v->xqd + c, v->h + c * CH, CH);
-                        }
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        GBuf *v = &bt[t];
+                        float *xo[1] = { v->h };
+                        mix_chunk(v, E, nch, c, P(l->ffn_res_q), 1, nb, 1, wn, xo);
+                        if (act_q8) ik_quant_x(v->xqq + c * CH, v->xqd + c, v->h + c * CH, CH);
+                    }
             }
             SYNC(IKP_FMIX);
             float inv_f[IK_MAXT];
@@ -751,15 +768,32 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
             }
             TICK(IKP_TOPK);
             /* ---- gate/up pairs of this group's f range for every expert of the union, each read
-             * once for its tokens; SiTU by the thread that computed them */
+             * once for its tokens; SiTU by the thread that computed them. One token: contiguous
+             * byte shares (long streams). A sweep: tasks (expert, 32 pairs) claimed dynamically,
+             * as an expert's cost grows with the tokens that chose it. */
             {
                 const IkMat *w = &l->gate_up;
-                const int q8 = act_q8 && ik_have_q8(w->type), np = w->hi[g] - w->lo[g];
-                const long tot = (long)nU * np, a = tot * me.r / me.n, z = tot * (me.r + 1) / me.n;
-                for (long x = a; x < z;) {
-                    const int u = (int)(x / np), p0 = (int)(x % np), nt = un[u];
-                    const int p1 = (z - x) < (np - p0) ? p0 + (int)(z - x) : np;
-                    const unsigned char *W = w->gp[g] + (size_t)ue[u] * 2 * np * w->rb;
+                const int q8 = act_q8 && ik_have_q8(w->type), np = w->hi[g] - w->lo[g], nbp = (np + 31) / 32;
+                const long ntask = (long)nU * nbp, tot = (long)nU * np;
+                long x = T == 1 ? tot * me.r / me.n : 0;
+                const long z = T == 1 ? tot * (me.r + 1) / me.n : 0;
+                for (;;) {
+                    int u, pa, pb;
+                    if (T == 1) {
+                        if (x >= z) break;
+                        u = (int)(x / np); pa = (int)(x % np);
+                        pb = pa + 64 < np ? pa + 64 : np;
+                        if (pb - pa > z - x) pb = pa + (int)(z - x);
+                        x += pb - pa;
+                    } else {
+                        const long c = claim(cnt, cb);
+                        if (c >= ntask) break;
+                        if (c < 0) continue;
+                        u = (int)(c / nbp); pa = (int)(c % nbp) * 32;
+                        pb = pa + 32 < np ? pa + 32 : np;
+                    }
+                    const int nt = un[u];
+                    const unsigned char *Wa = w->gp[g] + ((size_t)ue[u] * 2 * np + (size_t)2 * pa) * w->rb;
                     float gu[IK_MAXT][2 * 64], *Yp[IK_MAXT];
                     const float *Xp[IK_MAXT], *DXp[IK_MAXT];
                     const int8_t *XQp[IK_MAXT];
@@ -767,24 +801,20 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                         const GBuf *v = &bt[utok[u][i]];
                         Yp[i] = gu[i]; Xp[i] = v->h; XQp[i] = v->xqq; DXp[i] = v->xqd;
                     }
-                    for (int pa = p0; pa < p1; pa += 64) {
-                        const int pb = pa + 64 < p1 ? pa + 64 : p1;
-                        const unsigned char *Wa = W + (size_t)2 * pa * w->rb;
-                        if (q8) ik_rows_q8_P(w->type, Yp, XQp, DXp, nt, Wa, w->in, 0, 2 * (pb - pa));
-                        else ik_rows_P(w->type, Yp, Xp, nt, Wa, w->in, 0, 2 * (pb - pa));
-                        for (int i = 0; i < nt; i++) {
-                            const int t = utok[u][i];
-                            float *ac = bt[t].act + (size_t)uslot[u][i] * F + w->lo[g];
-                            for (int p = pa; p < pb; p++) {
-                                const float gt = gu[i][2 * (p - pa)] * inv_f[t];
-                                float up = gu[i][2 * (p - pa) + 1] * inv_f[t];
-                                if (m->lbeta > 0) up = m->lbeta * tanhf(up / m->lbeta);
-                                ac[p] = m->beta * tanhf(gt / m->beta) * sigm(gt) * up;
-                            }
+                    if (q8) ik_rows_q8_P(w->type, Yp, XQp, DXp, nt, Wa, w->in, 0, 2 * (pb - pa));
+                    else ik_rows_P(w->type, Yp, Xp, nt, Wa, w->in, 0, 2 * (pb - pa));
+                    for (int i = 0; i < nt; i++) {
+                        const int t = utok[u][i];
+                        float *ac = bt[t].act + (size_t)uslot[u][i] * F + w->lo[g];
+                        for (int p = pa; p < pb; p++) {
+                            const float gt = gu[i][2 * (p - pa)] * inv_f[t];
+                            float up = gu[i][2 * (p - pa) + 1] * inv_f[t];
+                            if (m->lbeta > 0) up = m->lbeta * tanhf(up / m->lbeta);
+                            ac[p] = m->beta * tanhf(gt / m->beta) * sigm(gt) * up;
                         }
                     }
-                    x += p1 - p0;
                 }
+                if (T > 1) cb += ntask + me.n;
             }
             SYNC(IKP_EXP_UP);
             GATHER(IKP_ACT, GA_ACT, OFF(act), flo, fhi, T * K, F);
@@ -835,16 +865,18 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
                 const int last = il + 1 == m->L;
                 const float *nq_q = P(last ? m->out_res_q : m->layer[il + 1].attn_res_q);
                 const int nq = last ? 1 : m->layer[il + 1].n_attn_q;
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++) {
-                            GBuf *v = &bt[t];
-                            const int i0 = c * CH;
-                            conv_ring(v->h + i0, v->ysum + i0, P(l->ffn_conv), ring2 + E, 2 * (size_t)E, pos + t, NULL, 1, NC, i0, i0 + CH);
-                            memcpy(ring2 + (size_t)((pos + t) % NR) * 2 * E + E + i0, v->ysum + i0, sizeof(float) * CH);
-                            for (int i = i0; i < i0 + CH; i++) v->cur[i] += v->h[i];
-                            stats_chunk(v, E, nch, c, nq_q, nq, nb);
-                        }
+                const float *bx[IK_MAXT];
+                for (int t = 0; t < T; t++) bx[t] = bt[t].ysum;
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        GBuf *v = &bt[t];
+                        const int i0 = c * CH;
+                        conv_ring(v->h + i0, v->ysum + i0, P(l->ffn_conv), ring2 + E, 2 * (size_t)E, pos + t, bx, pos, NULL, 1, NC, i0, i0 + CH);
+                        memcpy(ring2 + (size_t)((pos + t) % NR) * 2 * E + E + i0, v->ysum + i0, sizeof(float) * CH);
+                        for (int i = i0; i < i0 + CH; i++) v->cur[i] += v->h[i];
+                        stats_chunk(v, E, nch, c, nq_q, nq, nb);
+                    }
             }
             SYNC(IKP_FFN_OUT);
         }
@@ -852,24 +884,24 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
          * value); lm_head rows of this group for the wanted tokens, soft cap */
         if (nw > 0 || taps) {
             const float *wn[1] = { P(m->out_norm) };
-            for (int c = 0; c < nch; c++)
-                if (own(c, nch, &me))
-                    for (int t = 0; t < T; t++) {
-                        GBuf *v = &bt[t];
-                        float *xo[1] = { v->h };
-                        mix_chunk(v, E, nch, c, P(m->out_res_q), 1, nb, 1, wn, xo);
-                        if (trunk_q8) ik_quant_x(v->xq8 + c * CH, v->dxq + c, v->h + c * CH, CH);
-                    }
+            for (int x = 0; x < T * nch; x++)
+                if (own(x, T * nch, &me)) {
+                    const int t = x / nch, c = x % nch;
+                    GBuf *v = &bt[t];
+                    float *xo[1] = { v->h };
+                    mix_chunk(v, E, nch, c, P(m->out_res_q), 1, nb, 1, wn, xo);
+                    if (trunk_q8) ik_quant_x(v->xq8 + c * CH, v->dxq + c, v->h + c * CH, CH);
+                }
             SYNC(IKP_HEAD);
             float inv_o[IK_MAXT];
             for (int t = 0; t < T; t++) inv_o[t] = 1.0f / sqrtf(red(bt[t].stB, 0, nch) / (float)E + m->eps);
             if (taps && g == 0)
-                for (int c = 0; c < nch; c++)
-                    if (own(c, nch, &me))
-                        for (int t = 0; t < T; t++) {
-                            float *d = taps + ((size_t)t * ntap + ntap_l) * E;
-                            for (int i = c * CH; i < (c + 1) * CH; i++) d[i] = bt[t].h[i] * inv_o[t];
-                        }
+                for (int x = 0; x < T * nch; x++)
+                    if (own(x, T * nch, &me)) {
+                        const int t = x / nch, c = x % nch;
+                        float *d = taps + ((size_t)t * ntap + ntap_l) * E;
+                        for (int i = c * CH; i < (c + 1) * CH; i++) d[i] = bt[t].h[i] * inv_o[t];
+                    }
             if (nw > 0) {
                 const float *X[IK_MAXT], *DX[IK_MAXT];
                 const int8_t *XQ8[IK_MAXT];
@@ -902,4 +934,29 @@ const float *ik_forward(const IkModel *m, IkState *s, int token, int want_logits
     float *row = want_logits ? s->logits : NULL;
     if (ik_forward_n(m, s, &token, 1, &row, NULL, NULL, 0) != 0) return NULL;
     return want_logits ? s->logits : NULL;
+}
+
+void ik_argmax_rows(float *const *rows, int T, int n, int *out)
+{
+    float bv[IK_PROF_MAXT][IK_MAXT];
+    int bi[IK_PROF_MAXT][IK_MAXT], nth = 1;
+#pragma omp parallel
+    {
+        const int t = ik_tid(), p = omp_get_num_threads();
+        if (t == 0) nth = p;
+        const int a = (int)((long)n * t / p), z = (int)((long)n * (t + 1) / p);
+        for (int r = 0; r < T; r++) {
+            const float *x = rows[r];
+            int b = a;
+            for (int i = a + 1; i < z; i++) if (x[i] > x[b]) b = i;
+            bv[t][r] = a < z ? x[b] : -INFINITY;
+            bi[t][r] = b;
+        }
+    }
+    for (int r = 0; r < T; r++) {
+        int b = bi[0][r];
+        float v = bv[0][r];
+        for (int t = 1; t < nth; t++) if (bv[t][r] > v) { v = bv[t][r]; b = bi[t][r]; }
+        out[r] = b;
+    }
 }

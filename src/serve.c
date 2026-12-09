@@ -125,13 +125,6 @@ static void checkpoint(Srv *v)
     v->nsnap++;
 }
 
-static int argmax(const float *x, int n)
-{
-    int b = 0;
-    for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
-    return b;
-}
-
 int ik_serve(const IkModel *m, IkState *st, const char *path, IkDraft *dr, int spec_n)
 {
     Srv v;
@@ -269,8 +262,9 @@ int ik_serve(const IkModel *m, IkState *st, const char *path, IkDraft *dr, int s
                     for (int t = 0; t <= nd; t++) lr[t] = v.tmp + (size_t)t * m->nvp;
                     memcpy(v.ids + pos0, tt, sizeof(int) * (size_t)(nd + 1));
                     if (ik_forward_n(m, st, tt, nd + 1, lr, v.taps, v.tapl, v.ntapl) != 0) status = -5;
-                    int acc = 0;
-                    while (status == 0 && acc < nd && argmax(lr[acc], m->nv) == d[acc]) acc++;
+                    int acc = 0, am[IK_MAXT];
+                    if (status == 0) ik_argmax_rows(lr, nd, m->nv, am);
+                    while (status == 0 && acc < nd && am[acc] == d[acc]) acc++;
                     if (status == 0) {
                         ik_state_set_pos(st, pos0 + acc + 1);
                         if (ik_draft_context(dr, v.taps, acc + 1, pos0) != 0) status = -5;

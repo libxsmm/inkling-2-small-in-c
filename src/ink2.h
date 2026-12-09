@@ -94,6 +94,8 @@ int ik_forward_n(const IkModel *m, IkState *s, const int *tok, int T, float *con
 /* Rewind to an earlier position: free within the last IK_MAXT positions (positional rings and
  * caches keep everything before it) */
 void ik_state_set_pos(IkState *s, int pos);
+/* out[r] = argmax of rows[r][0..n) for r < T (the first maximum), over all threads */
+void ik_argmax_rows(float *const *rows, int T, int n, int *out);
 
 /* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c) */
 /* compute backend for llama.cpp's remote-backend patch on a UNIX socket (serve.c); with a

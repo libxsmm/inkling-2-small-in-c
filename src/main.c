@@ -155,6 +155,7 @@ int main(int argc, char **argv)
          * verified positions, rewind the rest (free: positional state) */
         int y = argmax(lg, m.nv), done = 1, pos = np;
         long nblk = 0, nacc = 0;
+        double tsw = 0, tac = 0;
         printf(" %d", y);
         const double a = ik_now();
         while (done < gen) {
@@ -165,15 +166,20 @@ int main(int argc, char **argv)
             tt[0] = y;
             for (int t = 0; t < n; t++) tt[t + 1] = dft[t];
             for (int t = 0; t <= n; t++) lr[t] = rows + (size_t)t * m.nvp;
+            const double ts = ik_now();
             if (ik_forward_n(&m, s, tt, n + 1, lr, taps, tapl, ntapl) != 0) { fprintf(stderr, "\nverify failed\n"); return 1; }
-            int acc = 0;
-            while (acc < n && argmax(lr[acc], m.nv) == dft[acc]) acc++;
+            const double tq = ik_now();
+            int am[IK_MAXT], acc = 0;
+            ik_argmax_rows(lr, n + 1, m.nv, am);
+            while (acc < n && am[acc] == dft[acc]) acc++;
+            tsw += tq - ts;
+            tac += ik_now() - tq;
             if (ik_draft_context(dr, taps, acc + 1, pos) != 0) { fprintf(stderr, "\ndraft context failed\n"); return 1; }
             pos += acc + 1;
             ik_state_set_pos(s, pos);
             nblk++; nacc += acc;
             for (int t = 0; t < acc && done < gen; t++, done++) printf(" %d", dft[t]);
-            y = argmax(lr[acc], m.nv);
+            y = am[acc];
             if (done < gen) { printf(" %d", y); done++; }
             fflush(stdout);
         }
@@ -182,8 +188,9 @@ int main(int argc, char **argv)
         double tc, tdr;
         ik_draft_stats(dr, &bl, &dd, &tc, &tdr);
         printf("\ndspark: %ld blocks of %d drafts, %.2f accepted/block (%.1f%%), %.2f tokens/sweep, "
-               "draft %.2f ms/block, context %.2f ms/block\n", nblk, dsp_n, (double)nacc / nblk,
-               100.0 * nacc / ((double)nblk * dsp_n), (double)(nacc + nblk) / nblk, 1e3 * tdr / bl, 1e3 * tc / bl);
+               "draft %.2f ms/block, context %.2f ms/block, verify sweep %.2f ms/block, accept %.2f ms/block\n", nblk, dsp_n, (double)nacc / nblk,
+               100.0 * nacc / ((double)nblk * dsp_n), (double)(nacc + nblk) / nblk, 1e3 * tdr / bl, 1e3 * tc / bl,
+               1e3 * tsw / nblk, 1e3 * tac / nblk);
         gen = done;
     }
     for (int stp = 0; !dr && stp < gen; stp++) {
@@ -222,8 +229,16 @@ int main(int argc, char **argv)
                 const double wall = ik_prof_work[0][k] + ik_prof_wait[0][k];
                 tw += wall;
                 tb += by[k];
-                printf("  %-16s wall %6.3f  max-work %6.3f (t%3d g%d)  mean-work %6.3f  mean-wait %6.3f", ik_prof_name[k],
-                       1e3 * wall / n, 1e3 * mx / n, at, ik_g.grp[at], 1e3 * sw / nt / n, 1e3 * sx / nt / n);
+                double gmn = 1e30, gmx = 0;
+                for (int gg = 0; gg < ik_g.ng; gg++) {
+                    double sg = 0;
+                    for (int t = 0; t < nt; t++) if (ik_g.grp[t] == gg) sg += ik_prof_work[t][k];
+                    sg /= ik_g.nth[gg];
+                    if (sg < gmn) gmn = sg;
+                    if (sg > gmx) gmx = sg;
+                }
+                printf("  %-16s wall %6.3f  max-work %6.3f (t%3d g%d)  mean-work %6.3f  mean-wait %6.3f  groups %6.3f-%6.3f", ik_prof_name[k],
+                       1e3 * wall / n, 1e3 * mx / n, at, ik_g.grp[at], 1e3 * sw / nt / n, 1e3 * sx / nt / n, 1e3 * gmn / n, 1e3 * gmx / n);
                 if (by[k] > 0) printf("  %5.3f GB  %6.0f / %6.0f GB/s", by[k] / 1e9, by[k] * n / wall / 1e9, by[k] * n / mx / 1e9);
                 printf("\n");
             }
