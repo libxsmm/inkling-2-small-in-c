@@ -8,8 +8,8 @@
 # Side-by-side code-prompt benchmark on 2S GNR (Kimi K3 demo setup): same GGUF (UD-Q2_K_XL),
 # same prompt, greedy, thinking effort 0, every streamed text delta timestamped.
 #   native     llama.cpp llama-server on all 256 cores (memory interleaved, --numa distribute)
-#   native_ds  the same + llama.cpp's built-in DSpark speculator (official mtp.safetensors)
-#   ink2       Inkling-2-Small in C (TP per SNC, int8 activations) behind the same llama-server
+#   native_ds  the same + llama.cpp's built-in DSpark speculator (Inkling-2-Small-DSpark-BF16.gguf)
+#   ink2       Inkling-2-Small in C (tensor parallel per SNC) behind the same llama-server
 #              binary with LLAMA_REMOTE_BACKEND
 #   ink2_ds    the same + the engine's DSpark (draft and verify inside the engine)
 set -uo pipefail
@@ -100,12 +100,12 @@ print(out)" 2>&1)
     echo "$a: compiles ($(grep -c warning cc_$a.txt || true) warnings), echo test: $r"; kill $P 2>/dev/null; wait $P 2>/dev/null; sleep 1
 done
 echo "=== render"
-B="Inkling-2-Small, 384-expert MoE, 2-bit GGUF (unsloth UD-Q2_K_XL), same file on both  |  2x Xeon 6980P (GNR), 256 cores each  |  greedy"
+B="Inkling-2-Small (384-expert MoE), 2-bit GGUF unsloth UD-Q2_K_XL, same file on both  |  2x Xeon 6980P, 256 threads each  |  greedy"
 [[ -f native_ds.json && -f ink2_ds.json ]] && $PY $D/render_gif.py native_ds.json ink2_ds.json native_ds_vs_ink2_ds.gif \
-    --left-title "llama.cpp + DSpark speculative (CPU, 256 thr)" --right-title "Inkling-2-Small in C + DSpark (TP per SNC, int8, Intel OpenMP)" \
+    --left-title "llama.cpp + DSpark (3 draft tokens)" --right-title "Inkling-2-Small in C + DSpark (3 draft tokens)" \
     --banner "$B" --idle-fps 1 2>&1 | tail -1
 [[ -f native.json && -f ink2_ds.json ]] && $PY $D/render_gif.py native.json ink2_ds.json native_vs_ink2_ds.gif \
-    --left-title "llama.cpp (CPU, 256 thr)" --right-title "Inkling-2-Small in C + DSpark (TP per SNC, int8, Intel OpenMP)" \
+    --left-title "llama.cpp" --right-title "Inkling-2-Small in C + DSpark (3 draft tokens)" \
     --banner "$B" --idle-fps 1 2>&1 | tail -1
 ls -la *.gif 2>/dev/null
 echo "=== done"; date

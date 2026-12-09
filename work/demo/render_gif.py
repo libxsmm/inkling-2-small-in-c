@@ -235,12 +235,18 @@ if MP4:
             for _ in range(k):
                 vw.send(buf)
 frames, durs, last, lastim = [], [], None, None
-t = 0.0
-while t <= T + a.speed / a.fps:
+t, ts = 0.0, []
+while True:
+    ts.append(t)
+    if t >= T:
+        break
     typing_ = t < T0
     fps = max(a.fps, 15) if typing_ else (a.idle_fps if a.idle_fps and t > T_IDLE + 1 else a.fps)
-    dur = 1000 / fps
-    im = frame(min(t, T))
+    t = min(t + 1 / fps * (1 if typing_ else a.speed), T)
+for i, t in enumerate(ts):
+    dt = ts[i + 1] - t if i + 1 < len(ts) else 0.0
+    dur = 1000 * dt / (1 if t < T0 else a.speed)
+    im = frame(t)
     if MP4:
         emit(im, dur); lastim = im
     else:
@@ -249,7 +255,6 @@ while t <= T + a.speed / a.fps:
             durs[-1] += dur
         else:
             frames.append(im.convert("P", palette=Image.ADAPTIVE, colors=a.colors)); durs.append(dur); last = b
-    t += dur / 1000 * (1 if typing_ else a.speed)
 if MP4:
     emit(lastim, a.tail * 1000); vw.close()
     lastim.save(os.path.splitext(a.out)[0] + "_final.png")
