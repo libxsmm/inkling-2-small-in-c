@@ -38,6 +38,7 @@ $(BUILD) $(BIN):
 TINY := tests/fixtures/tiny_v512.gguf
 TINY2 := tests/fixtures/tiny_e1024.gguf
 IDS  := 5,17,300,42,7,99,1,250,511,3,64,128,200,13,77,400,2,8,16,32,64,333
+IDS_LONG := $(shell seq -s, 1 330)
 
 $(TINY):
 	mkdir -p tests/fixtures && $(PYTHON) tools/ink2_tiny.py $@ --vocab 512
@@ -63,6 +64,17 @@ test: $(BIN)/test_gq $(BIN)/ink2 $(TINY) $(TINY2)
 	cmp $(BUILD)/tiny_t1.all.f32 $(BUILD)/tiny_t7.all.f32 && echo "thread-count invariance: bit-identical"
 	cmp $(BUILD)/tiny_t1.all.f32 $(BUILD)/tiny_g3.all.f32 && echo "group-count invariance: bit-identical"
 	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_t7.all.f32 $(BUILD)/tiny_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -3
+	OMP_NUM_THREADS=1 INK_ATT_CHUNK=3 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_c3t1 > /dev/null
+	OMP_NUM_THREADS=7 INK_GROUPS=3 INK_ATT_CHUNK=3 $(BIN)/ink2 $(TINY) --ids $(IDS) --gen 1 --all $(BUILD)/tiny_c3g3 > /dev/null
+	cmp $(BUILD)/tiny_c3t1.all.f32 $(BUILD)/tiny_c3g3.all.f32 && echo "attention chunks of 3: thread/group invariance bit-identical"
+	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_c3g3.all.f32 $(BUILD)/tiny_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
+	OMP_NUM_THREADS=3 INK_ATT_CHUNK=1 $(BIN)/ink2 $(TINY) --ids $(IDS_LONG) --gen 1 --all $(BUILD)/tiny_long_c1t3 > /dev/null
+	OMP_NUM_THREADS=7 INK_GROUPS=3 INK_ATT_CHUNK=1 $(BIN)/ink2 $(TINY) --ids $(IDS_LONG) --gen 1 --all $(BUILD)/tiny_long_c1g3 > /dev/null
+	OMP_NUM_THREADS=7 INK_ATT_CHUNK=0 $(BIN)/ink2 $(TINY) --ids $(IDS_LONG) --gen 1 --all $(BUILD)/tiny_long_c0 > /dev/null
+	cmp $(BUILD)/tiny_long_c1t3.all.f32 $(BUILD)/tiny_long_c1g3.all.f32 && echo "330 positions, widened chunks: thread/group invariance bit-identical"
+	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_long_c1g3.all.f32 $(BUILD)/tiny_long_c0.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
+	$(PYTHON) tools/ink2_ref.py $(TINY) $(BUILD)/tiny_long_ref --ids $(IDS_LONG) > /dev/null
+	$(PYTHON) tools/cmp_logits.py $(BUILD)/tiny_long_c1g3.all.f32 $(BUILD)/tiny_long_ref.all.f32 --vocab 512 --tol-cos 0.99999 | tail -1
 	@echo "make test: OK"
 
 clean:

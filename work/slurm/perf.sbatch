@@ -35,6 +35,9 @@ for cfg in ${CONFIGS:-node_q8 node_exact socket_q8 node_flat_q8}; do
         socket_q8)    run $cfg 128 INK_EXPERT_Q8=1 ;;
         node_syncoff) run $cfg 256 INK_EXPERT_Q8=1 INK_SYNC_OFF=1 ;;
         node_tq8)     run $cfg 256 INK_EXPERT_Q8=1 INK_TRUNK_Q8=1 ;;
+        node_tq8_c0)  run $cfg 256 INK_EXPERT_Q8=1 INK_TRUNK_Q8=1 INK_ATT_CHUNK=0 ;;
+        node_tq8_c16) run $cfg 256 INK_EXPERT_Q8=1 INK_TRUNK_Q8=1 INK_ATT_CHUNK=16 ;;
+        node_tq8_c64) run $cfg 256 INK_EXPERT_Q8=1 INK_TRUNK_Q8=1 INK_ATT_CHUNK=64 ;;
         node_flat_q8) run $cfg 256 INK_EXPERT_Q8=1 INK_GROUPS=1 ;;
         snc_q8)       run $cfg 42 INK_EXPERT_Q8=1 ;;
     esac
