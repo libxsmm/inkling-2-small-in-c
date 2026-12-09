@@ -61,7 +61,8 @@ def load(p):
     ev = [(t, s) for t, s in d["events"]]
     t = d.get("timings", {})
     return dict(prompt=d["prompt"], ev=ev, n=t.get("predicted_n", len(ev)), tps=t.get("predicted_per_second", 0),
-                pms=t.get("predicted_ms", 0), end=ev[-1][0] if ev else 0, first=ev[0][0] if ev else 0)
+                pms=t.get("predicted_ms", 0), end=ev[-1][0] if ev else 0, first=ev[0][0] if ev else 0,
+                fenced="```" in "".join(s for _, s in ev))
 
 
 L, R = load(a.left), load(a.right)
@@ -90,7 +91,8 @@ def colour_line(line, state):
     if not state["code"]:
         return [(line, FG)]
     if line.lstrip().startswith("#"):
-        return [(line, PINK)]
+        m = re.match(r"(\s*#\s*\w+)(.*)$", line)
+        return [(m.group(1), PINK), (m.group(2), YELLOW)] if m else [(line, PINK)]
     segs = []
     for m in TOKRE.finditer(line):
         s = m.group(0)
@@ -129,7 +131,7 @@ def pane(img, x0, title, S, tau, label):
     if not typing:
         lines.append([("", FG)])
     body = wrap(shown, a.cols)
-    st = {"code": False}
+    st = {"code": not S["fenced"]}   # "reply with only the code": no fence, the whole reply is C
     blines = []
     for bl in body:
         segs = colour_line(bl, st)
