@@ -1,0 +1,14 @@
+inkling-2-small-in-c
+Copyright 2026 the inkling-2-small-in-c authors
+
+This product includes software developed as part of this project, licensed under the
+Apache License, Version 2.0.
+
+================================================================================
+THIRD-PARTY COMPONENTS
+================================================================================
+
+  third_party/ggml_iq_grids.h   codebook tables of the ggml i-quant formats, copied from
+                                ggml (ggml/src/ggml-common.h), MIT License,
+                                Copyright (c) 2023-2026 The ggml authors.
+                                https://github.com/ggml-org/ggml
